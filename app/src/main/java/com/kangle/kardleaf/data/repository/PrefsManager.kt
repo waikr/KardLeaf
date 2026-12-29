@@ -1,18 +1,19 @@
 ﻿package com.kangle.kardleaf.data.repository
 
+import com.kangle.kardleaf.ui.editor.typography.EditorTypography
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import com.kangle.kardleaf.BuildConfig
 import com.kangle.kardleaf.data.repository.prefs.DashboardPreferences
 import com.kangle.kardleaf.data.repository.prefs.EditorPreferences
-import com.kangle.kardleaf.data.repository.prefs.PrivacyPreferences
 import com.kangle.kardleaf.data.repository.prefs.SyncPreferences
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 class PrefsManager(context: Context) {
+    private val batches by lazy { context.applicationContext.getSharedPreferences("markor_batches", Context.MODE_PRIVATE) }
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also { newPrefs ->
             val oldPrefs = context.getSharedPreferences(OLD_PREFS_NAME, Context.MODE_PRIVATE)
@@ -31,9 +32,8 @@ class PrefsManager(context: Context) {
                 }.apply()
             }
         }
-    private val syncPreferences = SyncPreferences(context, prefs)
-    val s3Preferences = com.kangle.kardleaf.data.repository.prefs.S3Preferences(context)
-    private val privacyPreferences = PrivacyPreferences(prefs)
+    internal val syncPreferences = SyncPreferences(context, prefs)
+
     private val editorPreferences = EditorPreferences(prefs)
     private val dashboardPreferences = DashboardPreferences(prefs)
 
@@ -101,14 +101,15 @@ class PrefsManager(context: Context) {
         private const val KEY_SELECTION_TOOLBAR_MERGE_DEFAULT_MIGRATED = "selection_toolbar_merge_default_migrated"
         private const val KEY_IMAGE_PATH_MODE = "image_path_mode"
         private const val KEY_RELATIVE_IMAGE_LOCATION = "relative_image_location"
-        private const val KEY_AUTO_BACKUP_INTERVAL_DAYS = "auto_backup_interval_days"
-        private const val KEY_AUTO_BACKUP_LAST_MS = "auto_backup_last_ms"
-        private const val KEY_AUTO_BACKUP_DIR_URI = "auto_backup_dir_uri"
+        private const val KEY_AUTO_BACKUP_INTERVAL_DAYS = "vault_auto_backup_interval_days"
+        private const val KEY_AUTO_BACKUP_LAST_MS = "vault_auto_backup_last_ms"
+        private const val KEY_AUTO_BACKUP_DIR_URI = "vault_auto_backup_dir_uri"
         private const val KEY_HISTORY_VERSION_LIMIT = "history_version_limit"
         private const val KEY_NOTE_SIDE_PANELS_ENABLED = "note_side_panels_enabled"
         private const val KEY_NOTE_SIDE_PANEL_OPEN_MODE = "note_side_panel_open_mode"
         private const val KEY_PREVIEW_DOUBLE_TAP_INTERVAL_MS = "preview_double_tap_interval_ms"
         private const val KEY_PREVIEW_THEME = "preview_theme"
+        private const val KEY_MIND_MAP_BACKGROUND = "mind_map_background"
         private const val KEY_MIND_MAP_THEME = "mind_map_theme"
         private const val KEY_TRASH_AUTO_CLEAN_DAYS = "trash_auto_clean_days"
         private const val KEY_PASSWORD_INPUT_MODE = "password_input_mode"
@@ -131,7 +132,7 @@ class PrefsManager(context: Context) {
         private const val KEY_AUTO_UPDATE_CHECK_ENABLED = "auto_update_check_enabled"
         private const val KEY_LAST_UPDATE_CHECK_DATE = "last_update_check_date"
         private const val KEY_UPDATE_CHECK_ETAG = "update_check_etag"
-        private const val KEY_UPDATE_CHECK_CACHE = "update_check_cache"
+        private const val KEY_UPDATE_CHECK_CACHE = "update_check_cache_v2"
         private const val KEY_SHOW_MARKDOWN_TASKS_IN_TASK_LIST = "show_markdown_tasks_in_task_list"
         private const val KEY_TASK_FOLDER_PATH_PREFIX = "task_folder_path_v2_"
         private const val KEY_PENDING_TASK_TRASH_IDS_PREFIX = "pending_task_trash_ids_v1_"
@@ -142,7 +143,6 @@ class PrefsManager(context: Context) {
         private const val KEY_DAILY_NOTE_FOLDER = "daily_note_folder"
         val DEFAULT_APP_LOGGING_ENABLED = BuildConfig.KARDLEAF_DEV_VARIANT
         const val DEFAULT_AUTO_UPDATE_CHECK_ENABLED = true
-        const val DEFAULT_WEBDAV_REALTIME_POLL_INTERVAL_MS = 1_000L
         const val DEFAULT_TRASH_FOLDER_NAME = ".trash"
         const val DEFAULT_QUICK_NOTE_FOLDER_NAME = "速记"
         const val LEGACY_TASK_FOLDER_NAME = "任务"
@@ -164,11 +164,6 @@ class PrefsManager(context: Context) {
         const val DEFAULT_CODEMIRROR_LIVE_PREVIEW_ENABLED = true
         const val DEFAULT_EDITING_IMAGE_PREVIEW_ENABLED = true
         const val DEFAULT_AUTO_CODEMIRROR_THRESHOLD_CHARS = 100_000
-        const val DEFAULT_EDITOR_FONT_SIZE_SP = 16f
-        const val DEFAULT_EDITOR_LINE_HEIGHT_MULTIPLIER = 1.55f
-        const val DEFAULT_EDITOR_LETTER_SPACING_SP = 0f
-        const val DEFAULT_EDITOR_PARAGRAPH_SPACING_DP = 8f
-        const val DEFAULT_EDITOR_FONT_FAMILY = "system"
         const val DEFAULT_APP_LANGUAGE = "zh"
         const val DEFAULT_EDITOR_BOTTOM_TOOLBAR_ALWAYS_VISIBLE = true
         const val DEFAULT_HOME_ACTION_STYLE = "BOTTOM_TOOLBAR"
@@ -179,14 +174,6 @@ class PrefsManager(context: Context) {
         const val MAX_THEME_CORNER_RADIUS_DP = 40
         const val MIN_AUTO_CODEMIRROR_THRESHOLD_CHARS = 10_000
         const val MAX_AUTO_CODEMIRROR_THRESHOLD_CHARS = 1_000_000
-        const val MIN_EDITOR_FONT_SIZE_SP = 12f
-        const val MAX_EDITOR_FONT_SIZE_SP = 30f
-        const val MIN_EDITOR_LINE_HEIGHT_MULTIPLIER = 1.0f
-        const val MAX_EDITOR_LINE_HEIGHT_MULTIPLIER = 2.5f
-        const val MIN_EDITOR_LETTER_SPACING_SP = -1f
-        const val MAX_EDITOR_LETTER_SPACING_SP = 3f
-        const val MIN_EDITOR_PARAGRAPH_SPACING_DP = 0f
-        const val MAX_EDITOR_PARAGRAPH_SPACING_DP = 32f
         const val MIN_HISTORY_VERSION_LIMIT = 0
         const val MAX_HISTORY_VERSION_LIMIT = 500
         const val MIN_PREVIEW_DOUBLE_TAP_INTERVAL_MS = 120
@@ -302,6 +289,12 @@ class PrefsManager(context: Context) {
             .getOrDefault(PreviewTheme.FOLLOW_APP)
     }
 
+    fun getMindMapBackground(): String = prefs.getString(KEY_MIND_MAP_BACKGROUND, "auto") ?: "auto"
+
+    fun saveMindMapBackground(key: String) {
+        prefs.edit().putString(KEY_MIND_MAP_BACKGROUND, key).apply()
+    }
+
     fun saveMindMapTheme(theme: MindMapTheme) {
         prefs.edit().putString(KEY_MIND_MAP_THEME, theme.key).apply()
     }
@@ -341,25 +334,12 @@ class PrefsManager(context: Context) {
 
     fun getAutoCodeMirrorThresholdChars(): Int = editorPreferences.getAutoCodeMirrorThresholdChars()
 
-    fun saveEditorFontSizeSp(sizeSp: Float) = editorPreferences.saveFontSizeSp(sizeSp)
+    internal fun editorTypography() = editorPreferences.typography()
 
-    fun getEditorFontSizeSp(): Float = editorPreferences.getFontSizeSp()
+    internal fun saveEditorTypography(config: EditorTypography) = editorPreferences.saveTypography(config)
 
-    fun saveEditorLineHeightMultiplier(multiplier: Float) = editorPreferences.saveLineHeightMultiplier(multiplier)
-
-    fun getEditorLineHeightMultiplier(): Float = editorPreferences.getLineHeightMultiplier()
-
-    fun saveEditorLetterSpacingSp(spacingSp: Float) = editorPreferences.saveLetterSpacingSp(spacingSp)
-
-    fun getEditorLetterSpacingSp(): Float = editorPreferences.getLetterSpacingSp()
-
-    fun saveEditorParagraphSpacingDp(spacingDp: Float) = editorPreferences.saveParagraphSpacingDp(spacingDp)
-
-    fun getEditorParagraphSpacingDp(): Float = editorPreferences.getParagraphSpacingDp()
-
-    fun saveEditorFontFamily(fontFamily: String) = editorPreferences.saveFontFamily(fontFamily)
-
-    fun getEditorFontFamily(): String = editorPreferences.getFontFamily()
+    internal fun observeEditorTypography(onChange: (EditorTypography) -> Unit) =
+        editorPreferences.observeTypography(onChange)
 
     fun saveAppLanguage(language: String) {
         prefs.edit().putString(KEY_APP_LANGUAGE, normalizeAppLanguage(language)).apply()
@@ -466,75 +446,9 @@ class PrefsManager(context: Context) {
         val direction: SortDirection,
     )
 
-    enum class WebDavSyncScope {
-        ROOM_DATABASE,
-        DATABASE_AND_VAULT,
+    fun markSyncDirty() {
+        getRootUri()?.let(syncPreferences::markDirty)
     }
-
-    enum class WebDavSyncMode {
-        FULL_PACKAGE,
-        INCREMENTAL,
-    }
-
-    data class WebDavSettings(
-        val serverUrl: String,
-        val username: String,
-        val password: String,
-        val remoteFolder: String,
-        val scope: WebDavSyncScope,
-        val mode: WebDavSyncMode,
-    )
-
-    fun getWebDavSettings(): WebDavSettings = syncPreferences.getSettings()
-
-    fun saveWebDavSettings(settings: WebDavSettings): Boolean = syncPreferences.saveSettings(settings)
-
-    fun getWebDavIncrementalLastUploadMs(): Long = syncPreferences.getIncrementalLastUploadMs()
-
-    fun saveWebDavIncrementalLastUploadMs(value: Long) = syncPreferences.saveIncrementalLastUploadMs(value)
-
-    fun isWebDavRealtimeSyncEnabled(): Boolean = syncPreferences.isRealtimeSyncEnabled()
-
-    fun saveWebDavRealtimeSyncEnabled(enabled: Boolean) = syncPreferences.saveRealtimeSyncEnabled(enabled)
-
-    fun getWebDavRealtimePollIntervalMs(): Long = syncPreferences.getRealtimePollIntervalMs()
-
-    fun saveWebDavRealtimePollIntervalMs(intervalMs: Long) = syncPreferences.saveRealtimePollIntervalMs(intervalMs)
-
-    fun markWebDavRealtimeLocalDirty() {
-        syncPreferences.markRealtimeLocalDirty()
-        getRootUri()?.let(s3Preferences::markDirty)
-    }
-
-    fun getWebDavRealtimeLocalDirtyMs(): Long = syncPreferences.getRealtimeLocalDirtyMs()
-
-    fun clearWebDavRealtimeLocalDirtyIfUnchanged(dirtyMs: Long) =
-        syncPreferences.clearRealtimeLocalDirtyIfUnchanged(dirtyMs)
-
-    fun getWebDavRealtimeKnownRemoteMarker(): String = syncPreferences.getRealtimeKnownRemoteMarker()
-
-    fun saveWebDavRealtimeKnownRemoteMarker(marker: String) = syncPreferences.saveRealtimeKnownRemoteMarker(marker)
-
-    fun getWebDavRealtimeLastUploadRemoteMarker(): String = syncPreferences.getRealtimeLastUploadRemoteMarker()
-
-    fun saveWebDavRealtimeLastUploadRemoteMarker(marker: String) =
-        syncPreferences.saveRealtimeLastUploadRemoteMarker(marker)
-
-    fun getWebDavFileSyncSnapshot(): String = syncPreferences.getFileSyncSnapshot()
-
-    fun saveWebDavFileSyncSnapshot(snapshot: String) = syncPreferences.saveFileSyncSnapshot(snapshot)
-
-    fun getWebDavPendingConflicts(): List<String> = syncPreferences.getPendingConflicts()
-
-    fun saveWebDavPendingConflicts(value: String) = syncPreferences.savePendingConflicts(value)
-
-    fun clearWebDavPendingConflicts() = syncPreferences.clearPendingConflicts()
-
-    fun getWebDavSyncLogs(): List<String> = syncPreferences.getSyncLogs()
-
-    fun appendWebDavSyncLog(message: String) = syncPreferences.appendSyncLog(message)
-
-    fun clearWebDavSyncLogs() = syncPreferences.clearSyncLogs()
 
     fun saveSortOrder(order: SortOrder) {
         prefs.edit().putString(KEY_SORT_ORDER, order.name).apply()
@@ -659,6 +573,8 @@ class PrefsManager(context: Context) {
     fun getDailyNoteFolder(): String =
         normalizeNotePath(prefs.getString(KEY_DAILY_NOTE_FOLDER, DEFAULT_DAILY_NOTE_FOLDER_NAME).orEmpty())
 
+    internal fun vaultRegistrySnapshot() = prefs.getString(KEY_VAULTS, null)
+
     fun getVaults(): List<VaultInfo> = VaultRegistryCodec.decode(prefs.getString(KEY_VAULTS, null))
 
     fun getActiveVault(): VaultInfo? {
@@ -695,9 +611,28 @@ class PrefsManager(context: Context) {
         return vault
     }
 
+    internal fun markorBatch(root: String): MarkorBatch? {
+        val folder = batches.getString("folder:$root", null) ?: return null
+        val sources = batches.getStringSet("sources:$root", null) ?: return null
+        return MarkorBatch(root, folder, batches.getBoolean("encrypt:$root", false), sources)
+    }
+
+    internal fun saveMarkorBatch(batch: MarkorBatch) {
+        val root = batch.root
+        check(batches.edit().putString("folder:$root", batch.folder)
+            .putBoolean("encrypt:$root", batch.encrypt)
+            .putStringSet("sources:$root", batch.sources).commit()) { "无法保存批量转换进度" }
+    }
+
+    internal fun clearMarkorBatch(root: String) {
+        batches.edit().remove("folder:$root").remove("encrypt:$root").remove("sources:$root").apply()
+    }
+
     fun removeVault(uri: String): VaultInfo? {
         val vaults = getVaults()
         val removed = vaults.firstOrNull { it.uri == uri } ?: return null
+        clearMarkorBatch(uri)
+        syncPreferences.forget(uri)
         val editor = prefs.edit().putString(KEY_VAULTS, VaultRegistryCodec.encode(vaults.filterNot { it.uri == uri }))
         if (getRootUri() == uri) editor.remove(KEY_ROOT_URI)
         editor.apply()
@@ -713,6 +648,7 @@ class PrefsManager(context: Context) {
 
     fun saveTrashFolderName(name: String) {
         val normalized = normalizeTrashFolderName(name)
+        if (FolderLock.contains(normalized)) return
         prefs.edit().putString(KEY_TRASH_FOLDER_NAME, normalized).apply()
     }
 
@@ -1064,15 +1000,15 @@ class PrefsManager(context: Context) {
 
     // region 侧边栏功能项编辑
     enum class DrawerItemId {
-        ALL_NOTES, RECENT, TASKS, NEW_DRAWING, FAVORITES, DRAFTS, TAGS, RANDOM, FILES, DATES, IMAGES, RELATIONSHIP_GRAPH, ARCHIVE, TRASH, PRIVACY, ONBOARDING, SETTINGS;
+        ALL_NOTES, RECENT, TASKS, NEW_DRAWING, PRIVACY, FAVORITES, DRAFTS, TAGS, RANDOM, FILES, DATES, IMAGES, RELATIONSHIP_GRAPH, ARCHIVE, TRASH, ONBOARDING, SETTINGS;
 
         companion object {
             val DEFAULT_ORDER: List<DrawerItemId> =
-                listOf(ALL_NOTES, RECENT, FAVORITES, PRIVACY, DRAFTS, ARCHIVE, DATES, IMAGES, TAGS, RANDOM, RELATIONSHIP_GRAPH, TRASH, TASKS, NEW_DRAWING, FILES, ONBOARDING, SETTINGS)
-            val DEFAULT_GROUP_START_ITEMS: Set<DrawerItemId> = setOf(FAVORITES, DATES)
+                listOf(ALL_NOTES, RECENT, PRIVACY, FAVORITES, DRAFTS, ARCHIVE, DATES, IMAGES, TAGS, RANDOM, RELATIONSHIP_GRAPH, TRASH, TASKS, NEW_DRAWING, FILES, ONBOARDING, SETTINGS)
+            val DEFAULT_GROUP_START_ITEMS: Set<DrawerItemId> = setOf(PRIVACY, DATES)
             val DEFAULT_HIDDEN_ITEMS: Set<DrawerItemId> = setOf(TASKS, NEW_DRAWING, FILES, ONBOARDING)
             val LEGACY_DEFAULT_ORDER: List<DrawerItemId> =
-                listOf(ALL_NOTES, RECENT, FAVORITES, PRIVACY, DRAFTS, ARCHIVE, DATES, IMAGES, RELATIONSHIP_GRAPH, TAGS, RANDOM, TASKS, NEW_DRAWING, FILES, TRASH, ONBOARDING, SETTINGS)
+                listOf(ALL_NOTES, RECENT, FAVORITES, DRAFTS, ARCHIVE, DATES, IMAGES, RELATIONSHIP_GRAPH, TAGS, RANDOM, TASKS, NEW_DRAWING, FILES, TRASH, ONBOARDING, SETTINGS)
             val LEGACY_DEFAULT_HIDDEN_ITEMS: Set<DrawerItemId> = setOf(TASKS, NEW_DRAWING, FILES, TRASH, ONBOARDING)
         }
     }
@@ -1154,6 +1090,10 @@ class PrefsManager(context: Context) {
             return DrawerItemId.DEFAULT_ORDER
         }
         val result = ids.toMutableList()
+        if (DrawerItemId.PRIVACY !in result) {
+            val index = result.indexOf(DrawerItemId.FAVORITES)
+            result.add(if (index >= 0) index else result.size, DrawerItemId.PRIVACY)
+        }
         if (DrawerItemId.RANDOM !in result) {
             val tagsIndex = result.indexOf(DrawerItemId.TAGS)
             result.add(if (tagsIndex >= 0) tagsIndex + 1 else result.size, DrawerItemId.RANDOM)
@@ -1237,7 +1177,6 @@ class PrefsManager(context: Context) {
             HomeBottomToolbarItemId.IMAGES -> DrawerItemId.IMAGES
             HomeBottomToolbarItemId.ARCHIVE -> DrawerItemId.ARCHIVE
             HomeBottomToolbarItemId.TRASH -> DrawerItemId.TRASH
-            HomeBottomToolbarItemId.PRIVACY -> DrawerItemId.PRIVACY
             HomeBottomToolbarItemId.SETTINGS,
             HomeBottomToolbarItemId.NEW_NOTE,
             HomeBottomToolbarItemId.NEW_DRAFT,
@@ -1269,13 +1208,13 @@ class PrefsManager(context: Context) {
 
     // region 首页底部工具栏功能项编辑
     enum class HomeBottomToolbarItemId {
-        TASKS, NEW_NOTE, NEW_DRAFT, NEW_DRAWING, NEW_FOLDER, ALL_NOTES, RECENT, FAVORITES, DRAFTS, TAGS, FILES, DATES, IMAGES, ARCHIVE, TRASH, PRIVACY, SETTINGS;
+        TASKS, NEW_NOTE, NEW_DRAFT, NEW_DRAWING, NEW_FOLDER, ALL_NOTES, RECENT, FAVORITES, DRAFTS, TAGS, FILES, DATES, IMAGES, ARCHIVE, TRASH, SETTINGS;
 
         companion object {
             val DEFAULT_ORDER: List<HomeBottomToolbarItemId> =
-                listOf(FILES, TASKS, NEW_NOTE, NEW_DRAFT, SETTINGS, NEW_FOLDER, ALL_NOTES, RECENT, FAVORITES, DRAFTS, TAGS, DATES, IMAGES, ARCHIVE, TRASH, PRIVACY)
+                listOf(FILES, TASKS, NEW_NOTE, NEW_DRAFT, SETTINGS, NEW_FOLDER, ALL_NOTES, RECENT, FAVORITES, DRAFTS, TAGS, DATES, IMAGES, ARCHIVE, TRASH)
             val DEFAULT_HIDDEN_ITEMS: Set<HomeBottomToolbarItemId> =
-                setOf(NEW_FOLDER, ALL_NOTES, RECENT, FAVORITES, DRAFTS, TAGS, DATES, IMAGES, ARCHIVE, TRASH, PRIVACY)
+                setOf(NEW_FOLDER, ALL_NOTES, RECENT, FAVORITES, DRAFTS, TAGS, DATES, IMAGES, ARCHIVE, TRASH)
         }
     }
 
@@ -1328,7 +1267,6 @@ class PrefsManager(context: Context) {
             HomeBottomToolbarItemId.IMAGES,
             HomeBottomToolbarItemId.ARCHIVE,
             HomeBottomToolbarItemId.TRASH,
-            HomeBottomToolbarItemId.PRIVACY,
         )
         val oldDefaultHidden = setOf(
             HomeBottomToolbarItemId.NEW_FOLDER,
@@ -1342,7 +1280,6 @@ class PrefsManager(context: Context) {
             HomeBottomToolbarItemId.IMAGES,
             HomeBottomToolbarItemId.ARCHIVE,
             HomeBottomToolbarItemId.TRASH,
-            HomeBottomToolbarItemId.PRIVACY,
         )
         prefs.edit().apply {
             if (savedOrder == oldDefaultOrder) {
@@ -1380,13 +1317,13 @@ class PrefsManager(context: Context) {
 
     // region 长按选择栏功能项编辑
     enum class SelectionToolbarItemId {
-        MOVE, COPY, MERGE, PIN, FAVORITE, TAG, ARCHIVE, PROPERTIES, SHARE, PRIVACY, DELETE;
+        MOVE, COPY, MERGE, PIN, FAVORITE, TAG, ARCHIVE, PROPERTIES, SHARE, DELETE;
 
         companion object {
             val DEFAULT_ORDER: List<SelectionToolbarItemId> =
-                listOf(MOVE, COPY, MERGE, PIN, FAVORITE, TAG, ARCHIVE, PROPERTIES, SHARE, PRIVACY, DELETE)
+                listOf(MOVE, COPY, MERGE, PIN, FAVORITE, TAG, ARCHIVE, PROPERTIES, SHARE, DELETE)
             val DEFAULT_MORE_ITEMS: Set<SelectionToolbarItemId> =
-                setOf(MERGE, ARCHIVE, PROPERTIES, SHARE, PRIVACY, DELETE)
+                setOf(MERGE, ARCHIVE, PROPERTIES, SHARE, DELETE)
             val DEFAULT_HIDDEN_ITEMS: Set<SelectionToolbarItemId> = emptySet()
         }
     }
@@ -1444,12 +1381,12 @@ class PrefsManager(context: Context) {
 
     // region 笔记详情顶部栏功能项编辑
     enum class EditorTopToolbarItemId {
-        MINDMAP, LABEL, OUTLINE, REMARKS, SEARCH, EDIT, KERNEL, HISTORY, PRIVACY, ARCHIVE, DELETE, MORE;
+        MINDMAP, LABEL, OUTLINE, REMARKS, SEARCH, EDIT, KERNEL, HISTORY, ARCHIVE, DELETE, MORE;
 
         companion object {
             val DEFAULT_ORDER: List<EditorTopToolbarItemId> =
-                listOf(SEARCH, EDIT, KERNEL, OUTLINE, REMARKS, HISTORY, MINDMAP, PRIVACY, ARCHIVE, DELETE, MORE, LABEL)
-            val DEFAULT_MORE_ITEMS: Set<EditorTopToolbarItemId> = setOf(KERNEL, HISTORY, MINDMAP, PRIVACY, ARCHIVE, DELETE)
+                listOf(SEARCH, EDIT, KERNEL, OUTLINE, REMARKS, HISTORY, MINDMAP, ARCHIVE, DELETE, MORE, LABEL)
+            val DEFAULT_MORE_ITEMS: Set<EditorTopToolbarItemId> = setOf(KERNEL, HISTORY, MINDMAP, ARCHIVE, DELETE)
             val DEFAULT_HIDDEN_ITEMS: Set<EditorTopToolbarItemId> = setOf(LABEL)
         }
     }
@@ -1475,24 +1412,31 @@ class PrefsManager(context: Context) {
     fun clearEditorTopToolbarItemLabels() = editorPreferences.clearTopToolbarItemLabels()
     // endregion
 
-    // region 应用密码 / 隐私密码
-    fun getAppPasswordHash(): String? = privacyPreferences.getAppPasswordHash()
+    // region 应用密码
+    internal fun folderPinHash(): String? = prefs.getString("folder_lock_pin_v1", null)
 
-    fun saveAppPasswordHash(hash: String?) = privacyPreferences.saveAppPasswordHash(hash)
+    internal fun saveFolderPinHash(hash: String): Boolean =
+        prefs.edit().putString("folder_lock_pin_v1", hash).commit()
 
-    fun isAppBiometricUnlockEnabled(): Boolean = privacyPreferences.isAppBiometricUnlockEnabled()
+    fun getAppPasswordHash(): String? = prefs.getString("app_password_hash", null)?.takeIf { it.isNotBlank() }
 
-    fun saveAppBiometricUnlockEnabled(enabled: Boolean) = privacyPreferences.saveAppBiometricUnlockEnabled(enabled)
+    fun saveAppPasswordHash(hash: String?) {
+        prefs.edit().apply {
+            if (hash.isNullOrBlank()) {
+                remove("app_password_hash")
+                remove("app_biometric_unlock")
+            } else {
+                putString("app_password_hash", hash)
+            }
+        }.apply()
+    }
 
-    fun getPrivacyPasswordHash(): String? = privacyPreferences.getPrivacyPasswordHash()
+    fun isAppBiometricUnlockEnabled(): Boolean = prefs.getBoolean("app_biometric_unlock", false)
 
-    fun savePrivacyPasswordHash(hash: String?) = privacyPreferences.savePrivacyPasswordHash(hash)
+    fun saveAppBiometricUnlockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("app_biometric_unlock", enabled).apply()
+    }
 
-
-    fun isPrivacyBiometricUnlockEnabled(): Boolean = privacyPreferences.isPrivacyBiometricUnlockEnabled()
-
-    fun savePrivacyBiometricUnlockEnabled(enabled: Boolean) =
-        privacyPreferences.savePrivacyBiometricUnlockEnabled(enabled)
     // endregion
 
     // region 图片路径模式

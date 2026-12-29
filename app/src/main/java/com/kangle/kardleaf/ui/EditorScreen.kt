@@ -1,7 +1,10 @@
 ﻿package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.ui.editor.typography.rememberTypography
+import com.kangle.kardleaf.data.repository.FolderLock
 import com.kangle.kardleaf.data.utils.EditorOpenSession
 import com.kangle.kardleaf.data.utils.KardLeafLog
+import com.kangle.kardleaf.data.utils.EditorBackTrace
 import com.kangle.kardleaf.data.utils.SearchQueryUtils
 import org.json.JSONObject
 import com.kangle.kardleaf.ui.editor.*
@@ -24,6 +27,9 @@ import com.kangle.kardleaf.ui.editor.quillpad.KardLeafQuillpadEditor
 import com.kangle.kardleaf.ui.editor.history.NoteInfoDialog
 import com.kangle.kardleaf.data.utils.KardLeafContentLimits
 import com.kangle.kardleaf.data.repository.RoomNoteRepository
+import com.kangle.kardleaf.data.templates.TemplateFile
+import com.kangle.kardleaf.data.templates.TemplateScanResult
+import com.kangle.kardleaf.data.templates.TemplateStore
 import android.net.Uri
 import android.os.SystemClock
 import android.view.KeyEvent as AndroidKeyEvent
@@ -55,6 +61,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
@@ -67,6 +74,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -89,6 +98,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.RadioButton
@@ -402,7 +412,7 @@ private fun EditorFileInfoText(
         formatEditorFileInfoText(
             date = date,
             charCount = charCount.value,
-            folder = folder,
+            folder = FolderLock.displayPath(folder),
         )
     }
     Text(
@@ -422,16 +432,10 @@ private fun EditorFileInfoText(
 fun EditorScreen(
     viewModel: MainViewModel,
     onBack: () -> Unit,
-    onLeavingEditorStart: () -> Unit = {},
+    onLeavingEditorStart: (EditorBackTrace?) -> Unit = {},
     editorOpenSession: EditorOpenSession? = null,
     onEditorFrameCommitted: (Long) -> Unit = {},
     initialLabel: String = "",
-    privacyNoteId: Long? = null,
-    privacyInitialTitle: String? = null,
-    privacyInitialContent: String? = null,
-    privacyDocumentKey: String? = null,
-    onSavePrivacyNote: ((Long, String, String, (Result<Long>) -> Unit) -> Unit)? = null,
-    onDeletePrivacyNote: (() -> Unit)? = null,
     onPickImage: (((Uri) -> Unit) -> Unit)? = null,
     openDrawingPadOnStart: Boolean = false,
     onDrawingPadStartConsumed: () -> Unit = {},
@@ -452,9 +456,8 @@ fun EditorScreen(
     val isEditorOpen by viewModel.isEditorOpen.collectAsState()
     val isOpeningNoteContent by viewModel.isOpeningNoteContent.collectAsState()
     val isShowingPartialLargeNote by viewModel.isShowingPartialLargeNote.collectAsState()
-    val isPrivacyEditor = privacyDocumentKey != null
-    val isNewRegularNote = !isPrivacyEditor && currentNote == null
-    val effectiveEditorOpen = isPrivacyEditor || isEditorOpen
+    val isNewRegularNote = currentNote == null
+    val effectiveEditorOpen = isEditorOpen
     val labels by viewModel.labels.collectAsState()
     val externalConflict by viewModel.externalConflict.collectAsState()
     var noteHistory by remember { mutableStateOf<List<NoteHistory>>(emptyList()) }
@@ -479,15 +482,23 @@ fun EditorScreen(
         KardLeafCustomFeatures.getEditorToolbarOrder(context, customFunctionItems)
     }
     val notePrefsManager = remember { PrefsManager(context) }
+    val templateStore = remember { TemplateStore(context) }
     var editorKernel by remember { mutableStateOf(notePrefsManager.getEditorKernel()) }
     val autoCodeMirrorThresholdChars = notePrefsManager.getAutoCodeMirrorThresholdChars()
     val codeMirrorLivePreviewEnabled = notePrefsManager.isCodeMirrorLivePreviewEnabled()
     val editingImagePreviewEnabled = notePrefsManager.isEditingImagePreviewEnabled()
-    val editorFontSizeSp = notePrefsManager.getEditorFontSizeSp()
-    val editorLineHeightMultiplier = notePrefsManager.getEditorLineHeightMultiplier()
-    val editorLetterSpacingSp = notePrefsManager.getEditorLetterSpacingSp()
-    val editorParagraphSpacingDp = notePrefsManager.getEditorParagraphSpacingDp()
-    val editorFontFamily = notePrefsManager.getEditorFontFamily()
+    var typeSettings by remember(notePrefsManager) { mutableStateOf(notePrefsManager.editorTypography()) }
+    DisposableEffect(notePrefsManager) {
+        val stop = notePrefsManager.observeEditorTypography { typeSettings = it }
+        onDispose { stop() }
+    }
+    val bodyTypography = rememberTypography(typeSettings) { missing ->
+        val current = notePrefsManager.editorTypography()
+        if (current.family == missing) {
+            notePrefsManager.saveEditorTypography(current.copy(family = "system"))
+            android.widget.Toast.makeText(context, localizedText("字体丢失或不可用，已恢复系统默认字体", "Font unavailable. Using the system font."), android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
     val previewThemeId = notePrefsManager.getPreviewTheme().name.lowercase()
     val editorBottomToolbarAlwaysVisible = notePrefsManager.isEditorBottomToolbarAlwaysVisible()
     var editorTopToolbarOrder by remember { mutableStateOf(notePrefsManager.getEditorTopToolbarItemOrder()) }
@@ -503,22 +514,20 @@ fun EditorScreen(
     fun isQuickNoteFolder(folder: String?): Boolean =
         folder == PrefsManager.DEFAULT_QUICK_NOTE_FOLDER_NAME ||
             folder == PrefsManager.LEGACY_DRAFT_FOLDER_NAME
-    val hideQuickNoteTitleInEditor = !isPrivacyEditor && (
+    val hideQuickNoteTitleInEditor = (
         isQuickNoteFolder(currentNote?.folder) ||
             isQuickNoteFolder(externalDraft?.folder) ||
             (currentNote == null && externalDraft == null && isQuickNoteFolder(initialLabel))
     )
 
-    val rawInitialTitle = if (isPrivacyEditor) privacyInitialTitle.orEmpty() else currentNote?.title ?: externalDraft?.title.orEmpty()
+    val rawInitialTitle = currentNote?.title ?: externalDraft?.title.orEmpty()
     val hideInitialTitleInEditor = remember(
         rawInitialTitle,
-        isPrivacyEditor,
         showNoteDetailTitle,
         editorUnnamedNoteDateFormat,
         editorHiddenFilenamePatterns,
     ) {
-        !isPrivacyEditor &&
-            !showNoteDetailTitle &&
+        !showNoteDetailTitle &&
             shouldHideDateFilenameTitle(
                 title = rawInitialTitle,
                 dateFormat = editorUnnamedNoteDateFormat,
@@ -526,7 +535,7 @@ fun EditorScreen(
             )
     }
     val initialTitle = if (hideQuickNoteTitleInEditor || hideInitialTitleInEditor) "" else rawInitialTitle
-    val rawInitialContent = if (isPrivacyEditor) privacyInitialContent.orEmpty() else currentNote?.content ?: externalDraft?.content.orEmpty()
+    val rawInitialContent = currentNote?.content ?: externalDraft?.content.orEmpty()
     val initialFrontMatter = remember(rawInitialContent) { NoteFormatUtils.parseFrontMatter(rawInitialContent) }
     val initialContent = initialFrontMatter.cleanContent
     val noteSidePanelProperties = remember(noteFrontMatterProperties, currentNote, initialTitle) {
@@ -540,7 +549,7 @@ fun EditorScreen(
     val fastScrollSignal = remember { EditorFastScrollSignal() }
     val externalDraftIdentityKey = remember(externalDraft) { System.identityHashCode(externalDraft) }
     val externalDraftFolderKey = externalDraft?.folder?.takeIf { it.isNotBlank() } ?: initialLabel
-    val editorDocumentKey = privacyDocumentKey ?: currentNote?.id ?: "external:$externalDraftIdentityKey:$externalDraftFolderKey"
+    val editorDocumentKey = currentNote?.id ?: "external:$externalDraftIdentityKey:$externalDraftFolderKey"
     val isOnlineWebNote =
         (currentNote?.sourceType ?: externalDraft?.sourceType)
             .equals(NoteFormatUtils.SOURCE_TYPE_WEB_ONLINE, ignoreCase = true)
@@ -567,10 +576,7 @@ fun EditorScreen(
     }
     var noteTextStats by remember(editorDocumentKey) { mutableStateOf<NoteTextStats?>(null) }
     val fileInfoFallbackDate = remember(editorDocumentKey) { Date() }
-    var effectivePrivacyNoteId by remember(privacyDocumentKey) { mutableStateOf(privacyNoteId ?: 0L) }
-    var privacyEditorDirty by remember(privacyDocumentKey) { mutableStateOf(false) }
     val defaultEditOpenSelection = if (
-        !isPrivacyEditor &&
         currentNote != null &&
         defaultOpenNoteMode == KardLeafCustomFeatures.OpenNoteMode.EDIT
     ) {
@@ -587,20 +593,19 @@ fun EditorScreen(
     }
     val hasMarkdownImages = remember(editorSurfaceContent) { containsMarkdownImageReferences(editorSurfaceContent) }
     val isManualCodeMirrorKernel = editorKernel == PrefsManager.EditorKernel.CODEMIRROR_LIVE_PREVIEW
-    val usesQuillpadStyleEditor = !isPrivacyEditor && editorKernel == PrefsManager.EditorKernel.QUILLPAD_STYLE
+    val usesQuillpadStyleEditor = editorKernel == PrefsManager.EditorKernel.QUILLPAD_STYLE
     val allowsCodeMirrorForThisNote = isManualCodeMirrorKernel || !hasMarkdownImages
     val usesCodeMirrorLikeEditor =
-        !isPrivacyEditor &&
-            allowsCodeMirrorForThisNote &&
+        allowsCodeMirrorForThisNote &&
             isManualCodeMirrorKernel
     val usesExternalEditorSnapshot = usesCodeMirrorLikeEditor
-    LaunchedEffect(editorKernel, isPrivacyEditor, hasMarkdownImages, editorSurfaceContent.length) {
+    LaunchedEffect(editorKernel, hasMarkdownImages, editorSurfaceContent.length) {
         KardLeafLog.d(
             "KardLeafCodeMirror",
             "screen editor kernel=$editorKernel useCodeMirror=$usesCodeMirrorLikeEditor " +
                 "useQuillpadStyle=$usesQuillpadStyleEditor " +
                 "autoSwitch=false hasImages=$hasMarkdownImages threshold=$autoCodeMirrorThresholdChars " +
-                "contentLen=${editorSurfaceContent.length} privacy=$isPrivacyEditor",
+                "contentLen=${editorSurfaceContent.length} ",
         )
     }
     editorController.acceptInitialSnapshot(
@@ -616,16 +621,12 @@ fun EditorScreen(
     var contextCanDeleteColumn by remember(editorDocumentKey) { mutableStateOf(false) }
 
     val isTemporaryDraft = currentNote == null && externalDraft?.isTemporary == true
-    var folder by remember(currentNote, externalDraft, initialLabel, isPrivacyEditor) {
+    var folder by remember(currentNote, externalDraft, initialLabel) {
         mutableStateOf(
-            if (isPrivacyEditor) {
-                ""
-            } else {
-                currentNote?.folder
-                    ?: externalDraft?.folder?.takeIf { it.isNotBlank() }
-                    ?: if (externalDraft?.forceRootFolder == true) "" else null
-                    ?: initialLabel
-            },
+            currentNote?.folder
+                ?: externalDraft?.folder?.takeIf { it.isNotBlank() }
+                ?: if (externalDraft?.forceRootFolder == true) "" else null
+                ?: initialLabel,
         )
     }
     var previewAttachments by remember(editorDocumentKey) { mutableStateOf(emptyMap<String, String>()) }
@@ -650,20 +651,16 @@ fun EditorScreen(
     var activeModeSwitchId by remember(editorDocumentKey) { mutableStateOf(0) }
     var committedModeSwitchId by remember(editorDocumentKey) { mutableStateOf(0) }
 
-    val isNewPrivacyNote = isPrivacyEditor && (privacyNoteId ?: 0L) <= 0L
     val codeMirrorEditAvailableForLargeNote =
-        !isPrivacyEditor &&
-            allowsCodeMirrorForThisNote &&
+        allowsCodeMirrorForThisNote &&
             (usesCodeMirrorLikeEditor || isManualCodeMirrorKernel)
-    val blocksDirectEditForLargeNote = !codeMirrorEditAvailableForLargeNote && !isNewPrivacyNote && editorSurfaceContent.length > DIRECT_EDIT_MAX_CHARS
+    val blocksDirectEditForLargeNote = !codeMirrorEditAvailableForLargeNote && editorSurfaceContent.length > DIRECT_EDIT_MAX_CHARS
     val defersAutoEditForLargeNote =
         !codeMirrorEditAvailableForLargeNote &&
             editorKernel == PrefsManager.EditorKernel.AUTO &&
-            !isNewPrivacyNote &&
             editorSurfaceContent.length > autoCodeMirrorThresholdChars
     val usesLargePlainTextPreview =
-        !isNewPrivacyNote &&
-            editorSurfaceContent.length > WEBVIEW_PREVIEW_MAX_CHARS
+        editorSurfaceContent.length > WEBVIEW_PREVIEW_MAX_CHARS
     val showsLargePlainTextPreview = usesLargePlainTextPreview || largePlainPreviewSnapshot != null
     val keepsModeSurfacesAlive = usesQuillpadStyleEditor || usesCodeMirrorLikeEditor
     var editorSurfaceCreated by remember(editorDocumentKey) {
@@ -675,7 +672,6 @@ fun EditorScreen(
     val usesOpeningEditShell =
         (isOpeningNoteContent || isShowingPartialLargeNote) &&
             !usesCodeMirrorLikeEditor &&
-            !isPrivacyEditor &&
             editorSurfaceContent.isNotEmpty() &&
             defaultOpenNoteMode == KardLeafCustomFeatures.OpenNoteMode.EDIT
     val isCodeMirrorOpening =
@@ -686,8 +682,8 @@ fun EditorScreen(
             defaultOpenNoteMode == KardLeafCustomFeatures.OpenNoteMode.EDIT
     val userPerfContentLen = editorSurfaceContent.length
     val userPerfSizeTier = userPerfNoteSizeTier(userPerfContentLen)
-    val isUserPerfLargeNote = !isNewPrivacyNote && userPerfContentLen >= USER_PERF_LARGE_NOTE_MIN_CHARS
-    val isUserPerfTrackedNote = !isNewPrivacyNote && userPerfContentLen > 0
+    val isUserPerfLargeNote = userPerfContentLen >= USER_PERF_LARGE_NOTE_MIN_CHARS
+    val isUserPerfTrackedNote = userPerfContentLen > 0
     val fallbackUserPerfOpenStartMs = remember(editorDocumentKey) { SystemClock.elapsedRealtime() }
     val userPerfOpenStartMs = editorOpenSession?.humanStartRealtimeMs ?: fallbackUserPerfOpenStartMs
     var userPerfScreenComposedLogged by remember(editorDocumentKey) { mutableStateOf(false) }
@@ -727,8 +723,7 @@ fun EditorScreen(
                                 !blocksDirectEditForLargeNote &&
                                 !defersAutoEditForLargeNote &&
                                 (
-                                    isNewPrivacyNote ||
-                                        (!isPrivacyEditor && currentNote == null) ||
+                                    (currentNote == null) ||
                                         defaultOpenNoteMode == KardLeafCustomFeatures.OpenNoteMode.EDIT
                                 )
                         )
@@ -900,6 +895,10 @@ fun EditorScreen(
     var showDateTimeMenu by remember { mutableStateOf(false) }
     var lastDateTimeMenuDismissAt by remember { mutableStateOf(0L) }
     var showQuickTextMenu by remember { mutableStateOf(false) }
+    var showTemplateDialog by remember { mutableStateOf(false) }
+    var templateScanResult by remember(editorDocumentKey) { mutableStateOf<TemplateScanResult?>(null) }
+    var templateScanLoading by remember(editorDocumentKey) { mutableStateOf(false) }
+    var templateSelection by remember(editorDocumentKey) { mutableStateOf<TextRange?>(null) }
     var showNoteSearch by remember { mutableStateOf(false) }
     var showDrawingPad by remember { mutableStateOf(false) }
     var isDownloadingWebImages by remember(editorDocumentKey) { mutableStateOf(false) }
@@ -939,6 +938,7 @@ fun EditorScreen(
     var previewHeadingScrollLevel by remember { mutableStateOf(0) }
     var isLeavingEditor by remember { mutableStateOf(false) }
     var isClosingEditor by remember { mutableStateOf(false) }
+    var pendingNavigation by remember(editorDocumentKey) { mutableStateOf<(() -> Unit)?>(null) }
     var isBottomToolbarExpanded by remember { mutableStateOf(false) }
     var toolbarDragFraction by remember { mutableStateOf(if (isBottomToolbarExpanded) 1f else 0f) }
     val coroutineScope = rememberCoroutineScope()
@@ -977,6 +977,7 @@ fun EditorScreen(
     var isKeyboardVisible by remember { mutableStateOf(false) }
     var outlineHeadings by remember { mutableStateOf<List<MarkdownHeading>>(emptyList()) }
     var selectedOutlineHeadingStartOffset by remember(editorDocumentKey) { mutableStateOf<Int?>(null) }
+    var mindMapError by remember(mindMapStateKey) { mutableStateOf<String?>(null) }
     var showMindMap by remember(mindMapStateKey) { mutableStateOf(false) }
     var mindMapAutoOpenHandled by remember(mindMapStateKey) { mutableStateOf(false) }
     var mindMapDocument by remember(mindMapStateKey) { mutableStateOf<MindMapDocument?>(null) }
@@ -1129,12 +1130,11 @@ fun EditorScreen(
         isEditing,
         isOpeningNoteContent,
         isNewRegularNote,
-        isNewPrivacyNote,
     ) {
         KardLeafLog.d(
             TITLE_TRACE_TAG,
             "title source key=$editorDocumentKey open=$effectiveEditorOpen editing=$isEditing " +
-                "showDetailTitle=$showNoteDetailTitle isPrivacy=$isPrivacyEditor " +
+                "showDetailTitle=$showNoteDetailTitle " +
                 "currentPath=${currentNote?.file?.path} currentTitle=${currentNote?.title} currentTitleLen=${currentNote?.title?.length ?: -1} " +
                 "draftTitle=${externalDraft?.title} draftTitleLen=${externalDraft?.title?.length ?: -1} " +
                 "rawInitialTitle=$rawInitialTitle rawInitialTitleLen=${rawInitialTitle.length} initialTitle=$initialTitle initialTitleLen=${initialTitle.length} " +
@@ -1151,7 +1151,7 @@ fun EditorScreen(
                 "noteContentLen=${currentNote?.content?.length ?: -1} notePreviewLen=${currentNote?.contentPreview?.length ?: -1} " +
                 "draftContentLen=${externalDraft?.content?.length ?: -1} initialTitleLen=${initialTitle.length} " +
                 "displayInitialTitleLen=${displayInitialTitle.length} initialContentLen=${initialContent.length} " +
-                "newRegular=$isNewRegularNote newPrivacy=$isNewPrivacyNote keyboardRequested=$hasRequestedNewNoteKeyboard",
+                "newRegular=$isNewRegularNote keyboardRequested=$hasRequestedNewNoteKeyboard",
         )
         KardLeafLog.d(
             LARGE_NOTE_OPEN_TRACE_TAG,
@@ -1167,16 +1167,16 @@ fun EditorScreen(
                 "initialContentLen=${initialContent.length} renderedPreviewLen=${renderedPreview.length} " +
                 "codeMirror=$usesCodeMirrorLikeEditor largeBlocked=$blocksDirectEditForLargeNote",
         )
-        if ((isNewRegularNote || isNewPrivacyNote) && effectiveEditorOpen) {
+        if (isNewRegularNote && effectiveEditorOpen) {
             KardLeafLog.d(
                 EDITOR_TRACE_TAG,
                 "new note keyboard gate key=$editorDocumentKey requested=$hasRequestedNewNoteKeyboard " +
-                    "regular=$isNewRegularNote privacy=$isNewPrivacyNote editing=$isEditing opening=$isOpeningNoteContent",
+                    "regular=$isNewRegularNote editing=$isEditing opening=$isOpeningNoteContent",
             )
         }
         if (
             !hasRequestedNewNoteKeyboard &&
-            (isNewRegularNote || isNewPrivacyNote) &&
+            isNewRegularNote &&
             effectiveEditorOpen &&
             isEditing &&
             !isOpeningNoteContent
@@ -1408,7 +1408,6 @@ fun EditorScreen(
         effectiveEditorOpen,
         currentNote?.file?.path,
         isEditing,
-        isPrivacyEditor,
         isClosingEditor,
         noteSidePanelsEnabled,
         noteSidePanelsReady,
@@ -1434,7 +1433,7 @@ fun EditorScreen(
         KardLeafLog.d(
             EDITOR_TOP_BAR_TRACE_TAG,
             "state key=$editorDocumentKey path=${currentNote?.file?.path} open=$effectiveEditorOpen editing=$isEditing " +
-                "privacy=$isPrivacyEditor closing=$isClosingEditor panelsEnabled=$noteSidePanelsEnabled " +
+                "closing=$isClosingEditor panelsEnabled=$noteSidePanelsEnabled " +
                 "panelsReady=$noteSidePanelsReady panelsActive=$noteSidePanelsActive mode=$noteSidePanelOpenMode " +
                 "toolbarEnabled=$noteSidePanelToolbarEnabled rawOrder=${editorTopToolbarOrder.toEditorTopBarLogText()} " +
                 "rawMore=${editorTopToolbarMoreItems.toEditorTopBarLogText()} rawHidden=${editorTopToolbarHiddenItems.toEditorTopBarLogText()} " +
@@ -1523,35 +1522,25 @@ fun EditorScreen(
         )
     }
 
-    fun addCurrentNoteToPrivacy(
-        note: Note,
-        onMoved: () -> Unit = {},
-    ) {
-        val snapshot = editorController.getSnapshot()
-        val privacyTitle = snapshot.title.ifBlank { note.title.ifBlank { note.file.nameWithoutExtension } }
-        val privacyContent = snapshot.content.ifBlank { note.content }
-        if (privacyTitle.isBlank() && privacyContent.isBlank()) {
-            context.showToast(localizedText("当前笔记为空，无法添加到隐私库", "This note is empty and cannot be protected"))
-            return
-        }
-        viewModel.moveNoteToPrivacy(note, privacyTitle, privacyContent) { moved ->
-            context.showToast(if (moved) localizedText("已移动到隐私库", "Moved to protected notes") else localizedText("移动到隐私库失败", "Could not move to protected notes"))
-            if (moved) {
-                onMoved()
-            }
-        }
-    }
-
     fun saveNote(
         saveHistory: Boolean = false,
         showToast: Boolean = false,
         noteTypeOverride: String? = null,
+        backTrace: EditorBackTrace? = null,
+        exitAfterDispatch: Boolean = false,
         onComplete: (() -> Unit)? = null,
     ) {
-        fun finishSave() {
-            onComplete?.invoke()
+        if (pendingNavigation != null || isClosingEditor) return
+        val request = viewModel.openNoteRequestVersion
+        pendingNavigation = onComplete
+        fun finishSave(saved: Boolean = true) {
+            if (onComplete == null) return
+            val navigate = pendingNavigation
+            pendingNavigation = null
+            if (request != viewModel.openNoteRequestVersion) backTrace?.report("superseded")
+            else if (saved) navigate?.invoke()
         }
-        if ((isOpeningNoteContent || isShowingPartialLargeNote) && !isPrivacyEditor && !usesCodeMirrorLikeEditor) {
+        if ((isOpeningNoteContent || isShowingPartialLargeNote) && !usesCodeMirrorLikeEditor) {
             KardLeafLog.d(EDITOR_TRACE_TAG, "saveNote skipped while note is in lightweight open state key=$editorDocumentKey")
             finishSave()
             return
@@ -1564,6 +1553,11 @@ fun EditorScreen(
         val startMs = SystemClock.elapsedRealtime()
 
         fun saveSnapshot(snapshot: KardLeafEditorSnapshot, source: String) {
+            backTrace?.mark("snapshot_$source")
+            if (request != viewModel.openNoteRequestVersion) {
+                finishSave(false)
+                return
+            }
             KardLeafLog.d(
                 EDITOR_TRACE_TAG,
                 "saveNote snapshot key=$editorDocumentKey source=$source saveHistory=$saveHistory titleLen=${snapshot.title.length} " +
@@ -1571,33 +1565,6 @@ fun EditorScreen(
                     "selection=${snapshot.selection} attached=${editorController.editorView != null}",
             )
             if (snapshot.title.isNotEmpty() || snapshot.content.isNotEmpty()) {
-                if (isPrivacyEditor) {
-                    val privacyTitle = snapshot.title.ifBlank { "未命名" }
-                    val isChanged = privacyEditorDirty ||
-                        privacyTitle != privacyInitialTitle.orEmpty().ifBlank { "未命名" } ||
-                        snapshot.content != privacyInitialContent.orEmpty()
-                    if (isChanged) {
-                        onSavePrivacyNote?.invoke(effectivePrivacyNoteId, privacyTitle, snapshot.content) { result ->
-                            result.onSuccess { savedId ->
-                                effectivePrivacyNoteId = savedId
-                                privacyEditorDirty = false
-                                if (showToast) context.showToast(localizedText("已保存", "Saved"))
-                            }.onFailure { error ->
-                                privacyEditorDirty = true
-                                context.showToast(error.message ?: localizedText("隐私笔记保存失败", "Failed to save protected note"))
-                            }
-                        }
-                        KardLeafLog.d(
-                            EDITOR_TRACE_TAG,
-                            "savePrivacyNote dispatched key=$editorDocumentKey id=$effectivePrivacyNoteId elapsed=${SystemClock.elapsedRealtime() - startMs}ms",
-                        )
-                    } else {
-                        if (showToast) context.showToast(localizedText("没有需要保存的修改", "No changes to save"))
-                        KardLeafLog.d(EDITOR_TRACE_TAG, "savePrivacyNote skipped unchanged key=$editorDocumentKey elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
-                    }
-                    finishSave()
-                    return
-                }
 
                 val note = buildCurrentNote(snapshot, noteTypeOverride)
                 val savedTitle = when {
@@ -1627,8 +1594,20 @@ fun EditorScreen(
                         "isChanged=$isChanged editorDirty=${viewModel.editorDirty.value}",
                 )
                 if (isChanged) {
-                    viewModel.saveNote(note, currentNote?.file, saveHistory = saveHistory)
-                    if (showToast) context.showToast(localizedText("已保存", "Saved"))
+                    backTrace?.mark("buildNote")
+                    if (exitAfterDispatch) {
+                        viewModel.saveOnExit(note, currentNote?.file, backTrace?.forkForSave())
+                        backTrace?.mark("saveDispatched")
+                        finishSave()
+                        return
+                    }
+                    viewModel.saveNote(note, currentNote?.file, saveHistory = saveHistory) { saved ->
+                        if (showToast && saved) context.showToast(localizedText("已保存", "Saved"))
+                        if ((showToast || onComplete != null) && !saved && !FolderLock.encrypted(note.folder)) {
+                            context.showToast(localizedText("保存未完成，修改已留在编辑器中，请重试", "Save failed. Your edits are still in the editor. Please try again."))
+                        }
+                        finishSave(saved && !viewModel.editorDirty.value)
+                    }
                     KardLeafLog.d(
                         EDITOR_TRACE_TAG,
                         "saveNote dispatched key=$editorDocumentKey source=$source changed=true elapsed=${SystemClock.elapsedRealtime() - startMs}ms",
@@ -1636,8 +1615,8 @@ fun EditorScreen(
                 } else {
                     if (showToast) context.showToast(localizedText("没有需要保存的修改", "No changes to save"))
                     KardLeafLog.d(EDITOR_TRACE_TAG, "saveNote skipped unchanged key=$editorDocumentKey source=$source elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
+                    finishSave()
                 }
-                finishSave()
             } else {
                 if (showToast) context.showToast(localizedText("当前笔记为空，未保存", "The note is empty and was not saved"))
                 KardLeafLog.w(EDITOR_TRACE_TAG, "saveNote skipped empty snapshot key=$editorDocumentKey source=$source elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
@@ -1658,18 +1637,60 @@ fun EditorScreen(
 
     fun markEditorDirty() {
         if (showNoteSearch && !usesCodeMirrorLikeEditor) noteSearchRevision++
-        if (isPrivacyEditor) {
-            privacyEditorDirty = true
-        } else if (!viewModel.editorDirty.value) {
-            viewModel.setEditorDirty(true)
+        viewModel.setEditorDirty(true)
+    }
+
+    fun openTemplatePicker() {
+        if (!isEditing || !(usesQuillpadStyleEditor || usesCodeMirrorLikeEditor) || isOnlineWebNote || isOpeningNoteContent || usesOpeningEditShell) {
+            context.showToast(localizedText("当前编辑器不可插入模板", "Templates are unavailable in the current editor"))
+            return
+        }
+        if (notePrefsManager.getRootUri().isNullOrBlank()) {
+            context.showToast(localizedText("请先选择笔记库", "Select a vault first"))
+            return
+        }
+        val rootUri = notePrefsManager.getRootUri()?.let(Uri::parse)
+        templateSelection = editorController.getSelection()
+        templateScanResult = templateStore.cachedScan(rootUri)
+        templateScanLoading = templateScanResult == null
+        showTemplateDialog = true
+    }
+
+    fun insertTemplate(file: TemplateFile) {
+        val scan = templateScanResult ?: return
+        val selection = templateSelection
+        showTemplateDialog = false
+        coroutineScope.launch {
+            val title = editorController.getSnapshot().title.ifBlank { rawInitialTitle }
+            val result = templateStore.renderTemplate(file, scan.settings, title)
+            val error = result.errorMessage
+            if (error != null) {
+                context.showToast(error)
+                return@launch
+            }
+            val content = result.content ?: return@launch
+            selection?.let { editorController.setSelection(it.start, it.end) }
+            editorController.replaceSelection(content)
+            markEditorDirty()
+            editorFocusRequestToken += 1
+            templateSelection = null
+        }
+    }
+
+    LaunchedEffect(showTemplateDialog, editorDocumentKey) {
+        if (!showTemplateDialog) return@LaunchedEffect
+        if (templateScanResult == null) templateScanLoading = true
+        templateScanResult = templateStore.scanTemplates(notePrefsManager.getRootUri()?.let(Uri::parse))
+        templateScanLoading = false
+    }
+
+    LaunchedEffect(notePrefsManager.getRootUri()) {
+        notePrefsManager.getRootUri()?.let(Uri::parse)?.let { rootUri ->
+            templateStore.scanTemplates(rootUri)
         }
     }
 
     fun openAiAssistant(snapshot: KardLeafEditorSnapshot) {
-        if (isPrivacyEditor) {
-            context.showToast(localizedText("隐私笔记不会发送到外部 AI", "Protected notes are not sent to external AI"))
-            return
-        }
         val config = aiPreferences.load()
         if (!config.isConfigured) {
             context.showToast(localizedText("请先在设置中配置 AI 助手", "Configure the AI assistant in Settings first"))
@@ -1868,7 +1889,7 @@ fun EditorScreen(
             editorController.updateExternalTitle(snapshot.title)
             editorController.updateExternalContentSnapshot(snapshot.content, snapshot.selection)
             switchedEditorSnapshot = snapshot
-            if (targetKernel == PrefsManager.EditorKernel.CODEMIRROR_LIVE_PREVIEW && isEditing && !isPrivacyEditor) {
+            if (targetKernel == PrefsManager.EditorKernel.CODEMIRROR_LIVE_PREVIEW && isEditing) {
                 pendingCodeMirrorKernelSwitch = PendingCodeMirrorKernelSwitch(
                     switchId = switchId,
                     sourceKernel = sourceKernel,
@@ -1922,12 +1943,7 @@ fun EditorScreen(
         if (snapshot != switchedEditorSnapshot) switchedEditorSnapshot = snapshot
     }
 
-    fun shouldSaveEditorOnLeave(): Boolean =
-        if (isPrivacyEditor) {
-            privacyEditorDirty || isNewPrivacyNote
-        } else {
-            currentNote == null || viewModel.editorDirty.value
-        }
+    fun shouldSaveEditorOnLeave(): Boolean = currentNote == null || viewModel.editorDirty.value
 
     fun syncUndoRedoState() {
         val nextCanUndo = editorController.canUndo()
@@ -2054,7 +2070,7 @@ fun EditorScreen(
     val attachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val selection = attachmentSelection
         attachmentSelection = null
-        if (uris.isNotEmpty() && selection != null && !isPrivacyEditor) {
+        if (uris.isNotEmpty() && selection != null) {
             val documentKey = editorDocumentKey
             val targetFolder = folder
             val contentBeforeImport = editorController.getText()
@@ -2088,7 +2104,7 @@ fun EditorScreen(
         }
     }
     fun launchAttachmentPicker() {
-        if (isPrivacyEditor || importingAttachment) return
+        if (importingAttachment) return
         attachmentSelection = editorController.getSelection()
         keyboardController?.hide()
         attachmentPicker.launch(arrayOf("*/*"))
@@ -2250,7 +2266,7 @@ fun EditorScreen(
 
     fun renderPreviewSnapshot(snapshot: KardLeafEditorSnapshot) {
         val contentLength = maxOf(initialContent.length, snapshot.content.length)
-        if (!isNewPrivacyNote && contentLength > WEBVIEW_PREVIEW_MAX_CHARS) {
+        if (contentLength > WEBVIEW_PREVIEW_MAX_CHARS) {
             val token = previewRenderToken + 1
             previewRenderToken = token
             renderedPreview = ""
@@ -2308,7 +2324,7 @@ fun EditorScreen(
         )
         coroutineScope.launch {
             val preparedMarkdown = viewModel.preparePreviewMarkdown(markdown, folder)
-            val attachments = if (isPrivacyEditor) emptyMap() else viewModel.resolvePreviewAttachments(markdown, folder)
+            val attachments = viewModel.resolvePreviewAttachments(markdown, folder)
             val mediaCount = attachments.values.count { value ->
                 val mime = Uri.parse(value).getQueryParameter("mime")
                 mime?.startsWith("video/") == true || mime?.startsWith("audio/") == true
@@ -3105,7 +3121,7 @@ fun EditorScreen(
     LaunchedEffect(pendingEditorSearchJump, editorDocumentKey, initialContent, isOpeningNoteContent) {
         val jump = pendingEditorSearchJump ?: return@LaunchedEffect
         val sameNote = currentNote?.id == jump.noteId
-        if (isPrivacyEditor || !sameNote || jump.query.isEmpty()) {
+        if (!sameNote || jump.query.isEmpty()) {
             viewModel.consumeEditorSearchJump(jump.requestId)
             return@LaunchedEffect
         }
@@ -3203,6 +3219,67 @@ fun EditorScreen(
             },
             targetFolder = folder,
             importImage = viewModel::importImage,
+        )
+    }
+
+    if (showTemplateDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showTemplateDialog = false
+                templateSelection = null
+            },
+            title = { Text("插入模板") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    when {
+                        templateScanResult == null && templateScanLoading -> Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator()
+                        }
+                        templateScanResult == null -> Text("正在读取模板……")
+                        else -> {
+                            val scan = templateScanResult!!
+                            scan.message?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            scan.errors.forEach { error ->
+                                Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            }
+                            if (scan.files.isEmpty()) {
+                                Text("未找到 Markdown 模板")
+                            } else {
+                                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                                    items(scan.files, key = { it.relativePath }) { file ->
+                                        TextButton(
+                                            onClick = { insertTemplate(file) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(file.relativePath, modifier = Modifier.fillMaxWidth())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showTemplateDialog = false
+                        templateSelection = null
+                    },
+                ) {
+                    Text("取消")
+                }
+            },
         )
     }
 
@@ -3505,21 +3582,31 @@ fun EditorScreen(
         CreateLabelDialog(
             onDismiss = { showCreateLabelDialog = false },
             onConfirm = { name ->
-                viewModel.createLabel(name)
-                folder = name
+                viewModel.createLabel(name) { created ->
+                    if (created) folder = name else context.showToast("无法创建分类，请检查名称、解锁状态和存储权限")
+                }
                 showCreateLabelDialog = false
             },
         )
     }
 
-    if (showLabelMenu && !isPrivacyEditor) {
+
+    if (showLabelMenu) {
+        val unlocked by viewModel.folderLocks.unlocked.collectAsState()
         MoveNotesBottomSheet(
-            availableLabels = labels,
+            availableLabels = remember(labels, unlocked) { labels.filter { FolderLock.canAccess(it, unlocked) } },
             onDismiss = {
                 lastLabelMenuDismissAt = SystemClock.uptimeMillis()
                 showLabelMenu = false
             },
             onMove = { targetLabel ->
+                if (FolderLock.encrypted(targetLabel) && currentNote?.file?.name?.endsWith(".jenc") != true &&
+                    viewModel.repository.markorPasswords.isEmpty()
+                ) {
+                    showLabelMenu = false
+                    viewModel.markorResult.value = "请先在设置 → 安全中添加默认加密密码。"
+                    return@MoveNotesBottomSheet
+                }
                 folder = targetLabel
                 lastLabelMenuDismissAt = SystemClock.uptimeMillis()
                 showLabelMenu = false
@@ -3538,9 +3625,9 @@ fun EditorScreen(
         }
     }
 
-    LaunchedEffect(currentNote?.file?.path, isPrivacyEditor, noteRemarkRefreshVersion) {
+    LaunchedEffect(currentNote?.file?.path, noteRemarkRefreshVersion) {
         val noteId = currentNote?.file?.path
-        if (!isPrivacyEditor && noteId != null) {
+        if (noteId != null) {
             noteRemarkDraft = ""
             viewModel.getNoteRemarks(noteId).collect { noteRemarks = it }
         } else {
@@ -3549,7 +3636,7 @@ fun EditorScreen(
         }
     }
 
-    LaunchedEffect(currentNote?.file?.path, isPrivacyEditor, rawInitialContent, noteRemarkRefreshVersion) {
+    LaunchedEffect(currentNote?.file?.path, rawInitialContent, noteRemarkRefreshVersion) {
         // Opening the editor already loaded the markdown text. Reuse that parsed
         // front matter instead of reading the same file again during the first frame.
         noteFrontMatterProperties = initialFrontMatter.properties
@@ -3592,7 +3679,7 @@ fun EditorScreen(
         )
     }
 
-    if (!isPrivacyEditor) externalConflict?.let { conflictNote ->
+    externalConflict?.let { conflictNote ->
         AlertDialog(
             onDismissRequest = { viewModel.dismissExternalConflict() },
             title = { Text(localizedText("文件冲突", "File conflict")) },
@@ -3637,24 +3724,23 @@ fun EditorScreen(
         )
     }
 
-    LaunchedEffect(currentNote, externalDraft, isPrivacyEditor) {
-        if (isPrivacyEditor) {
-            folder = ""
-        } else if (currentNote != null) {
+    LaunchedEffect(currentNote, externalDraft) {
+        if (currentNote != null) {
             folder = currentNote!!.folder
         } else {
             folder = externalDraft?.folder?.takeIf { it.isNotBlank() } ?: initialLabel
         }
     }
 
-    fun leaveEditor() {
+    fun leaveEditor(backTrace: EditorBackTrace? = null) {
         KardLeafLog.d(
             SAVE_PATH_TRACE_TAG,
             "leaveEditor start key=$editorDocumentKey currentPath=${currentNote?.file?.path} " +
                 "isEditing=$isEditing isLeaving=$isLeavingEditor isClosing=$isClosingEditor " +
                 "editorDirty=${viewModel.editorDirty.value} showSearch=$showNoteSearch",
         )
-        onLeavingEditorStart()
+        backTrace?.report("beforeExit")
+        onLeavingEditorStart(backTrace)
         isLeavingEditor = true
         isClosingEditor = true
         cancelPendingCodeMirrorKernelSwitch("leave_editor")
@@ -3662,29 +3748,38 @@ fun EditorScreen(
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
         editorController.releaseForClose(clearText = false)
+        backTrace?.mark("releaseEditor")
         onBack()
     }
 
-    fun leaveEditorAfterSaveIfNeeded(source: String) {
+    fun leaveEditorAfterSaveIfNeeded(source: String, start: Long = SystemClock.elapsedRealtime()) {
+        if (isClosingEditor) return
+        val trace = EditorBackTrace.start(source, start)
+        if (pendingNavigation != null) {
+            // Back replaces the pending preview. Keep the same snapshot and save.
+            pendingNavigation = { leaveEditor(trace) }
+            return
+        }
         val shouldSave = shouldSaveEditorOnLeave()
+        trace?.mark(if (shouldSave) "needsSave" else "noSave")
         KardLeafLog.d(
             SAVE_PATH_TRACE_TAG,
             "leave request source=$source key=$editorDocumentKey isEditing=$isEditing " +
                 "shouldSave=$shouldSave editorDirty=${viewModel.editorDirty.value} " +
-                "privacyDirty=$privacyEditorDirty currentPath=${currentNote?.file?.path}",
+                "currentPath=${currentNote?.file?.path}",
         )
         if (!shouldSave) {
             KardLeafLog.d(SAVE_PATH_TRACE_TAG, "leave request bypass-save source=$source key=$editorDocumentKey")
-            leaveEditor()
+            leaveEditor(trace)
             return
         }
-        saveNote(saveHistory = true) {
+        saveNote(saveHistory = true, backTrace = trace, exitAfterDispatch = true) {
             KardLeafLog.d(
                 SAVE_PATH_TRACE_TAG,
                 "leave request save-dispatched source=$source key=$editorDocumentKey " +
                     "currentPath=${currentNote?.file?.path}",
             )
-            leaveEditor()
+            leaveEditor(trace)
         }
     }
 
@@ -3825,7 +3920,7 @@ fun EditorScreen(
                 isEditing = false
                 return
             }
-            if (!usesCodeMirrorLikeEditor && !isNewPrivacyNote && currentTextLength > DIRECT_EDIT_MAX_CHARS) {
+            if (!usesCodeMirrorLikeEditor && currentTextLength > DIRECT_EDIT_MAX_CHARS) {
                 showLargeNoteEditBlockedToast()
                 isEditing = false
                 return
@@ -4189,9 +4284,8 @@ fun EditorScreen(
         showMindMap = true
     }
 
-    LaunchedEffect(editorDocumentKey, currentNote?.noteType, isOpeningNoteContent, isPrivacyEditor) {
+    LaunchedEffect(editorDocumentKey, currentNote?.noteType, isOpeningNoteContent) {
         if (
-            !isPrivacyEditor &&
             !isOpeningNoteContent &&
             isMindMapNoteFromFile &&
             !mindMapAutoOpenHandled
@@ -4260,7 +4354,6 @@ fun EditorScreen(
         if (
             !isOpeningNoteContent &&
             !blocksDirectEditForLargeNote &&
-            !isPrivacyEditor &&
             !isOnlineWebNote &&
             currentNote != null &&
             defaultOpenNoteMode == KardLeafCustomFeatures.OpenNoteMode.EDIT
@@ -4333,6 +4426,7 @@ fun EditorScreen(
 
 
     BackHandler {
+        val backStart = SystemClock.elapsedRealtime()
         KardLeafLog.d(
             BACK_TRACE_TAG,
             "Editor root BackHandler hit isEditing=$isEditing showNoteSearch=$showNoteSearch " +
@@ -4347,10 +4441,10 @@ fun EditorScreen(
                 "currentPath=${currentNote?.file?.path} currentTitle=${currentNote?.title} " +
                 "snapshotTitleLen=${backSnapshot.title.length} snapshotContentLen=${backSnapshot.content.length} " +
                 "snapshotContentHash=${backSnapshot.content.hashCode()} " +
-                "editorDirty=${viewModel.editorDirty.value} privacyDirty=$privacyEditorDirty " +
+                "editorDirty=${viewModel.editorDirty.value} " +
                 "hideQuickNoteTitle=$hideQuickNoteTitleInEditor hideInitialTitle=$hideInitialTitleInEditor rawInitialTitle=$rawInitialTitle",
         )
-        leaveEditorAfterSaveIfNeeded("system-back")
+        leaveEditorAfterSaveIfNeeded("system-back", backStart)
     }
 
     BackHandler(enabled = showNoteSearch) {
@@ -4554,6 +4648,23 @@ fun EditorScreen(
     }
 
     @Composable
+    fun TemplateToolbarAction() {
+        val canInsert = isEditing &&
+            (usesQuillpadStyleEditor || usesCodeMirrorLikeEditor) &&
+            !isOnlineWebNote &&
+            !isOpeningNoteContent &&
+            !usesOpeningEditShell &&
+            !blocksDirectEditForLargeNote
+        ToolbarIconButton(
+            text = "",
+            icon = templateToolbarIcon,
+            contentDescription = "插入模板",
+            enabled = canInsert,
+            onClick = { openTemplatePicker() },
+        )
+    }
+
+    @Composable
     fun ContextToolbarActions() {
         EditorContextToolbarActions(
             kind = if (isEditing && usesCodeMirrorLikeEditor && codeMirrorLivePreviewEnabled) contextToolbarKind else "",
@@ -4667,8 +4778,7 @@ fun EditorScreen(
                     navigationIcon = {
                     if (!showNoteSearch && isEditing) {
                         IconButton(onClick = {
-                            saveNote(saveHistory = true)
-                            enterPreviewMode()
+                            saveNote(saveHistory = true, onComplete = ::enterPreviewMode)
                         }) {
                             Icon(Icons.Outlined.Check, contentDescription = stringResource(R.string.done))
                         }
@@ -4763,25 +4873,23 @@ fun EditorScreen(
 
                         @Composable
                         fun LabelAction() {
-                            if (!isPrivacyEditor) {
-                                Box {
-                                    IconButton(onClick = {
-                                        val now = SystemClock.uptimeMillis()
-                                        val ignoreReopen = !showLabelMenu && now - lastLabelMenuDismissAt < MENU_REOPEN_GUARD_MS
-                                        KardLeafLog.d(BACK_TRACE_TAG, "Editor label click toggle menu showLabelMenu=$showLabelMenu ignoreReopen=$ignoreReopen")
-                                        if (!ignoreReopen) {
-                                            showMoreMenu = false
-                                            showHeadingMenu = false
-                                            showMathMenu = false
-                                            showLabelMenu = !showLabelMenu
-                                        }
-                                    }) {
-                                        Icon(
-                                            Icons.Outlined.FolderOpen,
-                                            contentDescription = stringResource(R.string.label),
-                                            modifier = Modifier.size(20.dp),
-                                        )
+                            Box {
+                                IconButton(onClick = {
+                                    val now = SystemClock.uptimeMillis()
+                                    val ignoreReopen = !showLabelMenu && now - lastLabelMenuDismissAt < MENU_REOPEN_GUARD_MS
+                                    KardLeafLog.d(BACK_TRACE_TAG, "Editor label click toggle menu showLabelMenu=$showLabelMenu ignoreReopen=$ignoreReopen")
+                                    if (!ignoreReopen) {
+                                        showMoreMenu = false
+                                        showHeadingMenu = false
+                                        showMathMenu = false
+                                        showLabelMenu = !showLabelMenu
                                     }
+                                }) {
+                                    Icon(
+                                        Icons.Outlined.FolderOpen,
+                                        contentDescription = stringResource(R.string.label),
+                                        modifier = Modifier.size(20.dp),
+                                    )
                                 }
                             }
                         }
@@ -4873,7 +4981,6 @@ fun EditorScreen(
 
                         val editorTopToolbarNoteOperationItems = setOf(
                             PrefsManager.EditorTopToolbarItemId.HISTORY,
-                            PrefsManager.EditorTopToolbarItemId.PRIVACY,
                             PrefsManager.EditorTopToolbarItemId.ARCHIVE,
                             PrefsManager.EditorTopToolbarItemId.DELETE,
                         )
@@ -4884,16 +4991,6 @@ fun EditorScreen(
                             if (note != null && !note.isTrashed) {
                                 IconButton(onClick = { showHistoryDialog = true }) {
                                     Icon(Icons.Outlined.History, contentDescription = localizedText("历史版本", "Version history"))
-                                }
-                            }
-                        }
-
-                        @Composable
-                        fun PrivacyAction() {
-                            val note = currentNote
-                            if (note != null && !note.isTrashed) {
-                                IconButton(onClick = { addCurrentNoteToPrivacy(note) { leaveEditor() } }) {
-                                    Icon(Icons.Outlined.Shield, contentDescription = localizedText("保护", "Protect"))
                                 }
                             }
                         }
@@ -4922,15 +5019,6 @@ fun EditorScreen(
                         fun DeleteAction() {
                             val note = currentNote
                             when {
-                                isPrivacyEditor && onDeletePrivacyNote != null -> {
-                                    IconButton(onClick = { onDeletePrivacyNote() }) {
-                                        Icon(
-                                            Icons.Outlined.DeleteOutline,
-                                            contentDescription = stringResource(R.string.delete),
-                                            tint = MaterialTheme.colorScheme.error,
-                                        )
-                                    }
-                                }
                                 note != null && note.isTrashed -> {
                                     IconButton(onClick = {
                                         viewModel.restoreNote(note)
@@ -4974,42 +5062,40 @@ fun EditorScreen(
 
                         @Composable
                         fun KernelAction() {
-                            if (!isPrivacyEditor) {
-                                Box {
-                                    IconButton(onClick = {
-                                        showLabelMenu = false
-                                        showMoreMenu = false
-                                        showHeadingMenu = false
-                                        showMathMenu = false
-                                        showKernelMenu = !showKernelMenu
-                                    }) {
-                                        Icon(
-                                            Icons.Outlined.Code,
-                                            contentDescription = notePrefsManager.getEditorTopToolbarItemLabel(
-                                                PrefsManager.EditorTopToolbarItemId.KERNEL,
-                                                editorTopToolbarItemLabel(PrefsManager.EditorTopToolbarItemId.KERNEL),
-                                            ),
+                            Box {
+                                IconButton(onClick = {
+                                    showLabelMenu = false
+                                    showMoreMenu = false
+                                    showHeadingMenu = false
+                                    showMathMenu = false
+                                    showKernelMenu = !showKernelMenu
+                                }) {
+                                    Icon(
+                                        Icons.Outlined.Code,
+                                        contentDescription = notePrefsManager.getEditorTopToolbarItemLabel(
+                                            PrefsManager.EditorTopToolbarItemId.KERNEL,
+                                            editorTopToolbarItemLabel(PrefsManager.EditorTopToolbarItemId.KERNEL),
+                                        ),
+                                    )
+                                }
+                                KardLeafDropdownMenu(
+                                    expanded = showKernelMenu,
+                                    onDismissRequest = { showKernelMenu = false },
+                                ) {
+                                    listOf(
+                                        PrefsManager.EditorKernel.QUILLPAD_STYLE to localizedText("原生内核", "Native editor"),
+                                        PrefsManager.EditorKernel.CODEMIRROR_LIVE_PREVIEW to "WebView",
+                                    ).forEach { (targetEditorKernel, label) ->
+                                        DropdownMenuItem(
+                                            text = { Text(label) },
+                                            trailingIcon = {
+                                                RadioButton(
+                                                    selected = editorKernel == targetEditorKernel,
+                                                    onClick = null,
+                                                )
+                                            },
+                                            onClick = { switchEditorKernel(targetEditorKernel) },
                                         )
-                                    }
-                                    KardLeafDropdownMenu(
-                                        expanded = showKernelMenu,
-                                        onDismissRequest = { showKernelMenu = false },
-                                    ) {
-                                        listOf(
-                                            PrefsManager.EditorKernel.QUILLPAD_STYLE to localizedText("原生内核", "Native editor"),
-                                            PrefsManager.EditorKernel.CODEMIRROR_LIVE_PREVIEW to "WebView",
-                                        ).forEach { (targetEditorKernel, label) ->
-                                            DropdownMenuItem(
-                                                text = { Text(label) },
-                                                trailingIcon = {
-                                                    RadioButton(
-                                                        selected = editorKernel == targetEditorKernel,
-                                                        onClick = null,
-                                                    )
-                                                },
-                                                onClick = { switchEditorKernel(targetEditorKernel) },
-                                            )
-                                        }
                                     }
                                 }
                             }
@@ -5030,16 +5116,14 @@ fun EditorScreen(
                                     )
                                 }
                                 PrefsManager.EditorTopToolbarItemId.LABEL -> {
-                                    if (!isPrivacyEditor) {
-                                        DropdownMenuItem(
-                                            text = { Text(localizedText("移动笔记", "Move note")) },
-                                            leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) },
-                                            onClick = {
-                                                showMoreMenu = false
-                                                showLabelMenu = true
-                                            },
-                                        )
-                                    }
+                                    DropdownMenuItem(
+                                        text = { Text(localizedText("移动笔记", "Move note")) },
+                                        leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            showLabelMenu = true
+                                        },
+                                    )
                                 }
                                 PrefsManager.EditorTopToolbarItemId.OUTLINE -> if (noteSidePanelToolbarEnabled) {
                                     DropdownMenuItem(
@@ -5086,22 +5170,20 @@ fun EditorScreen(
                                         )
                                     }
                                 }
-                                PrefsManager.EditorTopToolbarItemId.KERNEL -> if (!isPrivacyEditor) {
-                                    listOf(
-                                        PrefsManager.EditorKernel.QUILLPAD_STYLE to localizedText("原生内核", "Native editor"),
-                                        PrefsManager.EditorKernel.CODEMIRROR_LIVE_PREVIEW to "WebView",
-                                    ).forEach { (targetEditorKernel, label) ->
-                                        DropdownMenuItem(
-                                            text = { Text(label) },
-                                            trailingIcon = {
-                                                RadioButton(
-                                                    selected = editorKernel == targetEditorKernel,
-                                                    onClick = null,
-                                                )
-                                            },
-                                            onClick = { switchEditorKernel(targetEditorKernel) },
-                                        )
-                                    }
+                                PrefsManager.EditorTopToolbarItemId.KERNEL -> listOf(
+                                    PrefsManager.EditorKernel.QUILLPAD_STYLE to localizedText("原生内核", "Native editor"),
+                                    PrefsManager.EditorKernel.CODEMIRROR_LIVE_PREVIEW to "WebView",
+                                ).forEach { (targetEditorKernel, label) ->
+                                    DropdownMenuItem(
+                                        text = { Text(label) },
+                                        trailingIcon = {
+                                            RadioButton(
+                                                selected = editorKernel == targetEditorKernel,
+                                                onClick = null,
+                                            )
+                                        },
+                                        onClick = { switchEditorKernel(targetEditorKernel) },
+                                    )
                                 }
                                 PrefsManager.EditorTopToolbarItemId.HISTORY -> {
                                     val note = currentNote
@@ -5112,20 +5194,6 @@ fun EditorScreen(
                                         onClick = {
                                             if (note != null && !note.isTrashed) {
                                                 showHistoryDialog = true
-                                                showMoreMenu = false
-                                            }
-                                        },
-                                    )
-                                }
-                                PrefsManager.EditorTopToolbarItemId.PRIVACY -> {
-                                    val note = currentNote
-                                    DropdownMenuItem(
-                                        text = { Text(localizedText("保护", "Protect")) },
-                                        leadingIcon = { Icon(Icons.Outlined.Shield, null) },
-                                        enabled = note != null && !note.isTrashed,
-                                        onClick = {
-                                            if (note != null && !note.isTrashed) {
-                                                addCurrentNoteToPrivacy(note) { leaveEditor() }
                                                 showMoreMenu = false
                                             }
                                         },
@@ -5199,161 +5267,76 @@ fun EditorScreen(
                         @Composable
                         fun MoreAction() {
                             val currentNoteObj = currentNote
-                            if (isPrivacyEditor && onDeletePrivacyNote != null) {
-                                Box {
-                                    IconButton(onClick = {
-                                        val now = SystemClock.uptimeMillis()
-                                        val ignoreReopen = !showMoreMenu && now - lastMoreMenuDismissAt < MENU_REOPEN_GUARD_MS
-                                        KardLeafLog.d(BACK_TRACE_TAG, "Editor privacy more click toggle menu showMoreMenu=$showMoreMenu ignoreReopen=$ignoreReopen")
-                                        if (!ignoreReopen) {
-                                            showLabelMenu = false
-                                            showKernelMenu = false
-                                            showHeadingMenu = false
-                                            showMathMenu = false
-                                            showMoreMenu = !showMoreMenu
-                                        }
-                                    }) {
-                                        Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.more_options))
-                                    }
-                                    KardLeafDropdownMenu(
-                                        modifier =
-                                            Modifier.onPreviewKeyEvent { event ->
-                                                if (event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_BACK) {
-                                                    KardLeafLog.d(
-                                                        BACK_TRACE_TAG,
-                                                        "Editor privacy more popup onPreviewKeyEvent back action=${event.nativeKeyEvent.action} showMoreMenu=$showMoreMenu",
-                                                    )
-                                                }
-                                                false
-                                            },
-                                        expanded = showMoreMenu,
-                                        onDismissRequest = {
-                                            KardLeafLog.d(BACK_TRACE_TAG, "Editor note more onDismissRequest showMoreMenu=$showMoreMenu")
-                                            lastMoreMenuDismissAt = SystemClock.uptimeMillis()
-                                            showMoreMenu = false
-                                        },
-                                        properties = PopupProperties(
-                                            focusable = false,
-                                            dismissOnBackPress = false,
-                                            dismissOnClickOutside = true,
-                                        ),
-                                    ) {
-                                        val renderedMoreToolbarItems = editorTopToolbarMoreDisplayItems
-                                            .filter { it != PrefsManager.EditorTopToolbarItemId.LABEL }
-                                            .filter { it != PrefsManager.EditorTopToolbarItemId.KERNEL }
-                                            .filter { it !in editorTopToolbarNoteOperationItems }
-                                            .filter { it != PrefsManager.EditorTopToolbarItemId.EDIT || !isEditing }
-                                        renderedMoreToolbarItems.forEach { item ->
-                                            EditorTopToolbarMoreItem(item)
-                                        }
-                                        if (renderedMoreToolbarItems.isNotEmpty()) {
-                                            HorizontalDivider()
-                                        }
-                                        DiscardAction()
-                                        DropdownMenuItem(
-                                            text = { Text(stringResource(R.string.delete)) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Outlined.DeleteOutline,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                )
-                                            },
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .combinedClickable(
                                             onClick = {
-                                                showMoreMenu = false
-                                                onDeletePrivacyNote()
-                                            },
-                                        )
-                                    }
-                                }
-                            } else {
-                                Box {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .combinedClickable(
-                                                onClick = {
-                                                    val now = SystemClock.uptimeMillis()
-                                                    val ignoreReopen = !showMoreMenu && now - lastMoreMenuDismissAt < MENU_REOPEN_GUARD_MS
-                                                    KardLeafLog.d(
-                                                        BACK_TRACE_TAG,
-                                                        "Editor note more click toggle menu noteId=${currentNoteObj?.id ?: "new"} showMoreMenu=$showMoreMenu ignoreReopen=$ignoreReopen",
-                                                    )
-                                                    if (!ignoreReopen) {
-                                                        showLabelMenu = false
-                                                        showKernelMenu = false
-                                                        showHeadingMenu = false
-                                                        showMathMenu = false
-                                                        if (!showMoreMenu) {
-                                                            showDownloadWebImagesAction = currentNoteObj?.let { note ->
-                                                                val menuCheckContent =
-                                                                    if (viewModel.editorDirty.value) {
-                                                                        editorController.getSnapshot().content
-                                                                    } else {
-                                                                        note.content
-                                                                    }
-                                                                NoteFormatUtils.hasRemoteMarkdownImage(menuCheckContent)
-                                                            } ?: false
-                                                        }
-                                                        showMoreMenu = !showMoreMenu
-                                                    }
-                                                },
-                                                onLongClick = {
-                                                    currentNoteObj?.let { note ->
-                                                        addCurrentNoteToPrivacy(note) { leaveEditor() }
-                                                    }
-                                                },
-                                            ),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.more_options))
-                                    }
-                                    KardLeafDropdownMenu(
-                                        modifier =
-                                            Modifier.onPreviewKeyEvent { event ->
-                                                if (event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_BACK) {
-                                                    KardLeafLog.d(
-                                                        BACK_TRACE_TAG,
-                                                        "Editor note more popup onPreviewKeyEvent back action=${event.nativeKeyEvent.action} showMoreMenu=$showMoreMenu",
-                                                    )
-                                                }
-                                                false
-                                            },
-                                        expanded = showMoreMenu,
-                                        onDismissRequest = {
-                                            KardLeafLog.d(BACK_TRACE_TAG, "Editor note more onDismissRequest showMoreMenu=$showMoreMenu")
-                                            lastMoreMenuDismissAt = SystemClock.uptimeMillis()
-                                            showMoreMenu = false
-                                        },
-                                        properties = PopupProperties(
-                                            focusable = false,
-                                            dismissOnBackPress = false,
-                                            dismissOnClickOutside = true,
-                                        ),
-                                    ) {
-                                        val renderedMoreToolbarItems = editorTopToolbarMoreDisplayItems
-                                            .filter { it != PrefsManager.EditorTopToolbarItemId.EDIT || !isEditing }
-                                        var aiAssistantRendered = false
-                                        var discardRendered = false
-                                        renderedMoreToolbarItems.forEach { item ->
-                                            if (item == PrefsManager.EditorTopToolbarItemId.DELETE) {
-                                                DiscardAction()
-                                                discardRendered = true
-                                            }
-                                            EditorTopToolbarMoreItem(item)
-                                            if (item == PrefsManager.EditorTopToolbarItemId.MINDMAP) {
-                                                DropdownMenuItem(
-                                                    text = { Text(localizedText("AI 助手", "AI assistant")) },
-                                                    leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null) },
-                                                    onClick = {
-                                                        showMoreMenu = false
-                                                        requestAiSnapshot()
-                                                    },
+                                                val now = SystemClock.uptimeMillis()
+                                                val ignoreReopen = !showMoreMenu && now - lastMoreMenuDismissAt < MENU_REOPEN_GUARD_MS
+                                                KardLeafLog.d(
+                                                    BACK_TRACE_TAG,
+                                                    "Editor note more click toggle menu noteId=${currentNoteObj?.id ?: "new"} showMoreMenu=$showMoreMenu ignoreReopen=$ignoreReopen",
                                                 )
-                                                aiAssistantRendered = true
+                                                if (!ignoreReopen) {
+                                                    showLabelMenu = false
+                                                    showKernelMenu = false
+                                                    showHeadingMenu = false
+                                                    showMathMenu = false
+                                                    if (!showMoreMenu) {
+                                                        showDownloadWebImagesAction = currentNoteObj?.let { note ->
+                                                            val menuCheckContent =
+                                                                if (viewModel.editorDirty.value) {
+                                                                    editorController.getSnapshot().content
+                                                                } else {
+                                                                    note.content
+                                                                }
+                                                            NoteFormatUtils.hasRemoteMarkdownImage(menuCheckContent)
+                                                        } ?: false
+                                                    }
+                                                    showMoreMenu = !showMoreMenu
+                                                }
+                                            },
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.more_options))
+                                }
+                                KardLeafDropdownMenu(
+                                    modifier =
+                                        Modifier.onPreviewKeyEvent { event ->
+                                            if (event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_BACK) {
+                                                KardLeafLog.d(
+                                                    BACK_TRACE_TAG,
+                                                    "Editor note more popup onPreviewKeyEvent back action=${event.nativeKeyEvent.action} showMoreMenu=$showMoreMenu",
+                                                )
                                             }
+                                            false
+                                        },
+                                    expanded = showMoreMenu,
+                                    onDismissRequest = {
+                                        KardLeafLog.d(BACK_TRACE_TAG, "Editor note more onDismissRequest showMoreMenu=$showMoreMenu")
+                                        lastMoreMenuDismissAt = SystemClock.uptimeMillis()
+                                        showMoreMenu = false
+                                    },
+                                    properties = PopupProperties(
+                                        focusable = false,
+                                        dismissOnBackPress = false,
+                                        dismissOnClickOutside = true,
+                                    ),
+                                ) {
+                                    val renderedMoreToolbarItems = editorTopToolbarMoreDisplayItems
+                                        .filter { it != PrefsManager.EditorTopToolbarItemId.EDIT || !isEditing }
+                                    var aiAssistantRendered = false
+                                    var discardRendered = false
+                                    renderedMoreToolbarItems.forEach { item ->
+                                        if (item == PrefsManager.EditorTopToolbarItemId.DELETE) {
+                                            DiscardAction()
+                                            discardRendered = true
                                         }
-                                        if (!aiAssistantRendered) {
+                                        EditorTopToolbarMoreItem(item)
+                                        if (item == PrefsManager.EditorTopToolbarItemId.MINDMAP) {
                                             DropdownMenuItem(
                                                 text = { Text(localizedText("AI 助手", "AI assistant")) },
                                                 leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null) },
@@ -5362,18 +5345,29 @@ fun EditorScreen(
                                                     requestAiSnapshot()
                                                 },
                                             )
+                                            aiAssistantRendered = true
                                         }
-                                        currentNoteObj?.takeIf { showDownloadWebImagesAction }?.let { downloadableNote ->
-                                            DropdownMenuItem(
-                                                text = { Text("下载网页图片") },
-                                                leadingIcon = { Icon(Icons.Outlined.Download, null) },
-                                                enabled = !isDownloadingWebImages,
-                                                onClick = { downloadWebImages(downloadableNote) },
-                                            )
-                                        }
-                                        if (!discardRendered) {
-                                            DiscardAction()
-                                        }
+                                    }
+                                    if (!aiAssistantRendered) {
+                                        DropdownMenuItem(
+                                            text = { Text(localizedText("AI 助手", "AI assistant")) },
+                                            leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null) },
+                                            onClick = {
+                                                showMoreMenu = false
+                                                requestAiSnapshot()
+                                            },
+                                        )
+                                    }
+                                    currentNoteObj?.takeIf { showDownloadWebImagesAction }?.let { downloadableNote ->
+                                        DropdownMenuItem(
+                                            text = { Text("下载网页图片") },
+                                            leadingIcon = { Icon(Icons.Outlined.Download, null) },
+                                            enabled = !isDownloadingWebImages,
+                                            onClick = { downloadWebImages(downloadableNote) },
+                                        )
+                                    }
+                                    if (!discardRendered) {
+                                        DiscardAction()
                                     }
                                 }
                             }
@@ -5396,7 +5390,6 @@ fun EditorScreen(
                                 PrefsManager.EditorTopToolbarItemId.EDIT -> EditAction()
                                 PrefsManager.EditorTopToolbarItemId.KERNEL -> KernelAction()
                                 PrefsManager.EditorTopToolbarItemId.HISTORY -> HistoryAction()
-                                PrefsManager.EditorTopToolbarItemId.PRIVACY -> PrivacyAction()
                                 PrefsManager.EditorTopToolbarItemId.ARCHIVE -> ArchiveAction()
                                 PrefsManager.EditorTopToolbarItemId.DELETE -> DeleteAction()
                                 PrefsManager.EditorTopToolbarItemId.MORE -> MoreAction()
@@ -5566,8 +5559,7 @@ fun EditorScreen(
                                         icon = Icons.Outlined.Visibility,
                                         contentDescription = "预览",
                                         onClick = {
-                                            saveNote(saveHistory = true)
-                                            enterPreviewMode()
+                                            saveNote(saveHistory = true, onComplete = ::enterPreviewMode)
                                         },
                                     )
                                     KardLeafCustomFeatures.ToolbarItem.UNDO -> ToolbarIconButton(
@@ -5591,7 +5583,7 @@ fun EditorScreen(
                                         text = "",
                                         icon = Icons.Outlined.AttachFile,
                                         contentDescription = "附件",
-                                        enabled = !isPrivacyEditor && !importingAttachment,
+                                        enabled = !importingAttachment,
                                         onClick = { launchAttachmentPicker() },
                                     )
                                     KardLeafCustomFeatures.ToolbarItem.IMAGE -> ToolbarIconButton(
@@ -5608,6 +5600,7 @@ fun EditorScreen(
                                     )
                                     KardLeafCustomFeatures.ToolbarItem.DATETIME -> DateTimeToolbarAction()
                                     KardLeafCustomFeatures.ToolbarItem.SYMBOLS -> QuickTextToolbarAction()
+                                    KardLeafCustomFeatures.ToolbarItem.TEMPLATE -> TemplateToolbarAction()
                                     KardLeafCustomFeatures.ToolbarItem.HEADING,
                                     KardLeafCustomFeatures.ToolbarItem.HEADING2,
                                     KardLeafCustomFeatures.ToolbarItem.HEADING3 -> HeadingToolbarAction()
@@ -5678,8 +5671,7 @@ fun EditorScreen(
                                             icon = Icons.Outlined.Visibility,
                                             contentDescription = "预览",
                                             onClick = {
-                                                saveNote(saveHistory = true)
-                                                enterPreviewMode()
+                                                saveNote(saveHistory = true, onComplete = ::enterPreviewMode)
                                             },
                                         )
                                         KardLeafCustomFeatures.ToolbarItem.UNDO -> ToolbarIconButton(
@@ -5708,7 +5700,7 @@ fun EditorScreen(
                                             text = "",
                                             icon = Icons.Outlined.AttachFile,
                                             contentDescription = "附件",
-                                            enabled = !isPrivacyEditor && !importingAttachment,
+                                            enabled = !importingAttachment,
                                             onClick = { launchAttachmentPicker() },
                                         )
                                         KardLeafCustomFeatures.ToolbarItem.IMAGE -> ToolbarIconButton(
@@ -5724,7 +5716,8 @@ fun EditorScreen(
                                             onClick = { openDrawingPad() },
                                         )
                                         KardLeafCustomFeatures.ToolbarItem.DATETIME -> DateTimeToolbarAction()
-                                    KardLeafCustomFeatures.ToolbarItem.SYMBOLS -> QuickTextToolbarAction()
+                                        KardLeafCustomFeatures.ToolbarItem.SYMBOLS -> QuickTextToolbarAction()
+                                        KardLeafCustomFeatures.ToolbarItem.TEMPLATE -> TemplateToolbarAction()
                                         KardLeafCustomFeatures.ToolbarItem.HEADING,
                                         KardLeafCustomFeatures.ToolbarItem.HEADING2,
                                         KardLeafCustomFeatures.ToolbarItem.HEADING3 -> HeadingToolbarAction()
@@ -5907,11 +5900,7 @@ fun EditorScreen(
                         textColor = MaterialTheme.colorScheme.onBackground,
                         hintColor = MaterialTheme.colorScheme.onSurfaceVariant,
                         titleTextSize = MaterialTheme.typography.titleLarge.fontSize,
-                        contentTextSize = editorFontSizeSp.sp,
-                        contentLineHeightMultiplier = editorLineHeightMultiplier,
-                        contentLetterSpacingSp = editorLetterSpacingSp,
-                        contentParagraphSpacingDp = editorParagraphSpacingDp,
-                        contentFontFamily = editorFontFamily,
+                        typography = bodyTypography,
                         requestFocusToken = editorFocusRequestToken,
                         onFocusRequestHandled = ::handleEditorFocusRequest,
                         initialSelection = editorSurfaceSelection,
@@ -5974,11 +5963,11 @@ fun EditorScreen(
                         textColor = MaterialTheme.colorScheme.onBackground,
                         hintColor = MaterialTheme.colorScheme.onSurfaceVariant,
                         titleTextSize = MaterialTheme.typography.titleLarge.fontSize,
-                        contentTextSize = editorFontSizeSp.sp,
-                        contentLineHeightMultiplier = editorLineHeightMultiplier,
-                        contentLetterSpacingSp = editorLetterSpacingSp,
-                        contentParagraphSpacingDp = editorParagraphSpacingDp,
-                        contentFontFamily = editorFontFamily,
+                        contentTextSize = typeSettings.sizeSp.sp,
+                        contentLineHeightMultiplier = typeSettings.height,
+                        contentLetterSpacingSp = typeSettings.letterSp,
+                        contentParagraphSpacingDp = typeSettings.paragraphDp,
+                        contentFontFamily = typeSettings.family,
                         requestFocusToken = editorFocusRequestToken,
                         onFocusRequestHandled = ::handleEditorFocusRequest,
                         initialSelection = editorSurfaceSelection,
@@ -6066,11 +6055,7 @@ fun EditorScreen(
                     textColor = MaterialTheme.colorScheme.onBackground,
                     hintColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     titleTextSize = MaterialTheme.typography.titleLarge.fontSize,
-                    contentTextSize = editorFontSizeSp.sp,
-                    contentLineHeightMultiplier = editorLineHeightMultiplier,
-                    contentLetterSpacingSp = editorLetterSpacingSp,
-                    contentParagraphSpacingDp = editorParagraphSpacingDp,
-                    contentFontFamily = editorFontFamily,
+                    typography = bodyTypography,
                     isDark = isDark,
                     showTitle = showBars && !hideQuickNoteTitleInEditor,
                     livePreviewEnabled = codeMirrorLivePreviewEnabled,
@@ -6238,11 +6223,7 @@ fun EditorScreen(
                             .then(userPerfAreaFirstFrameModifier("largePlainPreview")),
                         onUserInteraction = { hideNoteSearchCursor("large plain preview touch") },
                         onFastScrollSourceScrolled = { fastScrollSignal.notifyScrollChanged() },
-                        contentTextSizeSp = editorFontSizeSp,
-                        contentLineHeightMultiplier = editorLineHeightMultiplier,
-                        contentLetterSpacingSp = editorLetterSpacingSp,
-                        contentParagraphSpacingDp = editorParagraphSpacingDp,
-                        contentFontFamily = editorFontFamily,
+                        typography = bodyTypography,
                         onFirstContentLaidOut = {
                             if (isUserPerfTrackedNote && !userPerfFirstContentLaidOutLogged) {
                                 userPerfFirstContentLaidOutLogged = true
@@ -6354,11 +6335,7 @@ fun EditorScreen(
                             }
                         },
                         doubleTapIntervalMs = previewDoubleTapIntervalMs,
-                        contentFontSizeSp = editorFontSizeSp,
-                        contentLineHeightMultiplier = editorLineHeightMultiplier,
-                        contentLetterSpacingSp = editorLetterSpacingSp,
-                        contentParagraphSpacingDp = editorParagraphSpacingDp,
-                        contentFontFamily = editorFontFamily,
+                        typography = bodyTypography,
                         previewTheme = previewThemeId,
                         onCheckboxToggled = { index, checked ->
                             if (!isOnlineWebNote && !isOpeningNoteContent) {
@@ -6367,20 +6344,10 @@ fun EditorScreen(
                                 val updatedSnapshot = snapshot.copy(content = newText)
                                 editorController.replaceAll(newText)
                                 renderPreviewSnapshot(updatedSnapshot)
-                                if (isPrivacyEditor) {
-                                    val privacyTitle = snapshot.title.ifBlank { "未命名" }
-                                    onSavePrivacyNote?.invoke(effectivePrivacyNoteId, privacyTitle, newText) { result ->
-                                        result.onSuccess { savedId -> effectivePrivacyNoteId = savedId }
-                                            .onFailure { error ->
-                                                context.showToast(error.message ?: localizedText("隐私笔记保存失败", "Failed to save protected note"))
-                                            }
-                                    }
-                                } else {
-                                    viewModel.saveNote(
-                                        buildCurrentNote(updatedSnapshot),
-                                        currentNote?.file,
-                                    )
-                                }
+                                viewModel.saveNote(
+                                    buildCurrentNote(updatedSnapshot),
+                                    currentNote?.file,
+                                )
                             }
                         },
                     )
@@ -6504,6 +6471,13 @@ fun EditorScreen(
             )
         }
         if (showMindMap) {
+            mindMapError?.let { message ->
+                AlertDialog(
+                    onDismissRequest = { mindMapError = null },
+                    text = { Text(message) },
+                    confirmButton = { TextButton(onClick = { mindMapError = null }) { Text("知道了") } },
+                )
+            }
             MarkdownMindMapScreen(
                 displayTitle = mindMapDisplayTitle,
                 document = mindMapDocument,
@@ -6572,9 +6546,9 @@ fun EditorScreen(
                             "targetParentIndex=$targetParentIndex targetChildIndex=$targetChildIndex " +
                             "nodes=${document?.nodes?.size ?: 0} contentLen=${editSnapshot.content.length} " +
                             "contentHash=${editSnapshot.content.hashCode()} editorDirty=${viewModel.editorDirty.value} " +
-                            "isEditing=$isEditing movingTitle=${movingNode?.text} movingDepth=${movingNode?.depth ?: -1} " +
+                            "isEditing=$isEditing movingDepth=${movingNode?.depth ?: -1} " +
                             "movingParent=${movingNode?.parentIndex} oldChildIndex=$oldChildIndex " +
-                            "movingSubtreeEnd=$movingSubtreeEnd targetParentTitle=${targetParent?.text} " +
+                            "movingSubtreeEnd=$movingSubtreeEnd " +
                             "targetParentDepth=${targetParent?.depth ?: -1} targetChildCount=${targetChildren.size} " +
                             "preflight=${preflightRejection ?: "accepted"}",
                     )
@@ -6582,6 +6556,9 @@ fun EditorScreen(
                         moveMindMapSubtreeToPosition(it, movingIndex, targetParentIndex, targetChildIndex)
                     }
                     if (moveResult == null) {
+                        if (preflightRejection == null && document?.hasUnclosedFence == true) {
+                            mindMapError = "请先在原文中补全末尾代码块的结束标记"
+                        }
                         KardLeafLog.d(
                             MIND_MAP_GESTURE_TRACE_TAG,
                             "callback move result=rejected gesture=$gestureSequence movingIndex=$movingIndex " +
@@ -6627,13 +6604,14 @@ fun EditorScreen(
                             "callback add-child accepted parentIndex=$parentIndex newIndex=${addResult?.nodeIndex}",
                         )
                         mindMapInitialEditIndex = addResult?.nodeIndex
-                        context.showToast("已在「${addResult?.contextTitle}」下添加子节点")
                     } else {
                         KardLeafLog.d(
                             MIND_MAP_GESTURE_TRACE_TAG,
                             "callback add-child rejected parentIndex=$parentIndex",
                         )
-                        context.showToast("当前节点不能继续添加子节点")
+                        mindMapError = if (addResult == null && mindMapDocument?.hasUnclosedFence == true) {
+                            "请先在原文中补全末尾代码块的结束标记"
+                        } else "当前节点不能继续添加子节点"
                     }
                 },
                 onNodeAddSibling = { anchorIndex, siblingTitle, renameIndex, renameTitle ->
@@ -6653,13 +6631,14 @@ fun EditorScreen(
                             "callback add-sibling accepted anchorIndex=$anchorIndex newIndex=${addResult?.nodeIndex}",
                         )
                         mindMapInitialEditIndex = addResult?.nodeIndex
-                        context.showToast("已在「${addResult?.contextTitle}」后添加同级节点")
                     } else {
                         KardLeafLog.d(
                             MIND_MAP_GESTURE_TRACE_TAG,
                             "callback add-sibling rejected anchorIndex=$anchorIndex",
                         )
-                        context.showToast("当前节点不能添加同级节点")
+                        mindMapError = if (addResult == null && mindMapDocument?.hasUnclosedFence == true) {
+                            "请先在原文中补全末尾代码块的结束标记"
+                        } else "当前节点不能添加同级节点"
                     }
                 },
                 onNodeRename = { nodeIndex, renamedTitle ->
@@ -6676,13 +6655,11 @@ fun EditorScreen(
                             MIND_MAP_GESTURE_TRACE_TAG,
                             "callback rename accepted nodeIndex=$nodeIndex resultTitleLen=${renameResult?.nodeTitle?.length ?: -1}",
                         )
-                        context.showToast("已重命名为「${renameResult?.nodeTitle}」")
                     } else {
                         KardLeafLog.d(
                             MIND_MAP_GESTURE_TRACE_TAG,
                             "callback rename rejected nodeIndex=$nodeIndex",
                         )
-                        context.showToast("节点名称没有变化")
                     }
                 },
                 onNodeDelete = { nodeIndex ->

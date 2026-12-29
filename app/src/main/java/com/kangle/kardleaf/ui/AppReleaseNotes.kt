@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -75,6 +76,7 @@ internal fun AppUpdateDialog(
 ) {
     val context = LocalContext.current
     val update = result as? AppUpdateCheckResult.UpdateAvailable
+    val latestRelease = update?.releases?.firstOrNull()
     fun text(chinese: String, english: String) = if (settingsEnglish) english else chinese
 
     AlertDialog(
@@ -106,21 +108,29 @@ internal fun AppUpdateDialog(
                             buildString {
                                 append(text("当前版本：", "Current version: "))
                                 append(BuildConfig.VERSION_NAME)
-                                append("\n")
-                                append(text("最新版本：", "Latest version: "))
-                                append(result.release.tagName)
-                                if (result.release.publishedDate.isNotBlank()) {
-                                    append("\n")
-                                    append(text("发布日期：", "Published: "))
-                                    append(result.release.publishedDate)
-                                }
                             },
                         )
-                        if (result.release.releaseNotes.isNotBlank()) {
-                            AppReleaseNotes(
-                                markdown = result.release.releaseNotes,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                        result.releases.forEachIndexed { index, release ->
+                            if (index > 0) HorizontalDivider()
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    buildString {
+                                        append(text("版本：", "Version: "))
+                                        append(release.tagName)
+                                        if (release.publishedDate.isNotBlank()) {
+                                            append("\n")
+                                            append(text("发布日期：", "Published: "))
+                                            append(release.publishedDate)
+                                        }
+                                    },
+                                )
+                                if (release.releaseNotes.isNotBlank()) {
+                                    AppReleaseNotes(
+                                        markdown = release.releaseNotes,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -137,19 +147,19 @@ internal fun AppUpdateDialog(
             TextButton(
                 onClick = {
                     onDismiss()
-                    update?.let { available ->
+                    latestRelease?.let { release ->
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(available.release.downloadUrl)))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.downloadUrl)))
                         }.onFailure {
                             context.showToast(text("无法打开下载链接", "Unable to open download link"))
                         }
                     }
                 },
             ) {
-                Text(text(if (update != null) "下载更新" else "确定", if (update != null) "Download" else "OK"))
+                Text(text(if (latestRelease != null) "下载更新" else "确定", if (latestRelease != null) "Download" else "OK"))
             }
         },
-        dismissButton = if (update != null) {
+        dismissButton = if (latestRelease != null) {
             {
                 TextButton(onClick = onDismiss) {
                     Text(text("稍后", "Later"))

@@ -57,7 +57,6 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Label
 import androidx.compose.material.icons.outlined.Link
-import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PushPin
@@ -129,7 +128,6 @@ internal fun settingsPageTitle(page: String): String {
             "cardModifiedDateFormat" -> "Modified date format"
             "openNote" -> "Default editor mode"
             "sidePanelOpenMode" -> "Side panel trigger"
-            "backup" -> "Data backup"
             "vault" -> "Vaults"
             "drawerStyle" -> "Sidebar"
             "interface" -> "Interface"
@@ -147,7 +145,7 @@ internal fun settingsPageTitle(page: String): String {
             "editorTopToolbar" -> "Top toolbar"
             "editorTextSelectionToolbar" -> "Text selection toolbar"
             "selectionToolbar" -> "Selection toolbar"
-            "editorTypography" -> "Editor font"
+            "editorTypography" -> "Font and typography"
             "appLanguage" -> "Language"
             "drawerEdit" -> "Customize sidebar"
             "imagePath" -> "Image path format"
@@ -157,8 +155,7 @@ internal fun settingsPageTitle(page: String): String {
             "previewTheme" -> "Preview theme"
             "autoCodeMirrorThreshold" -> "Automatic editor threshold"
             "trashAutoClean" -> "Automatic trash cleanup"
-            "webDav" -> "Cloud sync"
-            "s3" -> "Cloud sync"
+            "sync" -> "Sync"
             "autoBackup" -> "Auto backup"
             "taskReminders" -> "Tasks & reminders"
             "taskFolder" -> "Task list location"
@@ -172,7 +169,7 @@ internal fun settingsPageTitle(page: String): String {
             else -> "Settings"
         }
     }
-    if (page == "editorTypography") return "字体"
+    if (page == "editorTypography") return "字体与排版"
     if (page == "appLanguage") return "语言"
     return when (page) {
         "layout" -> "布局模式"
@@ -186,7 +183,6 @@ internal fun settingsPageTitle(page: String): String {
         "cardModifiedDateFormat" -> "修改日期格式"
         "openNote" -> "默认编辑器模式"
         "sidePanelOpenMode" -> "侧滑面板弹出方式"
-        "backup" -> "数据备份"
         "vault" -> "笔记库"
         "drawerStyle" -> "侧边栏"
         "drawerSettings" -> "侧边栏"
@@ -212,8 +208,7 @@ internal fun settingsPageTitle(page: String): String {
         "previewTheme" -> "预览主题"
         "autoCodeMirrorThreshold" -> "自动切换字数"
         "trashAutoClean" -> "自动清理回收站"
-        "webDav" -> "云同步"
-        "s3" -> "云同步"
+        "sync" -> "同步"
         "autoBackup" -> "自动备份"
         "taskReminders" -> "任务与提醒"
         "taskFolder" -> "任务清单位置"
@@ -347,6 +342,7 @@ internal fun toolbarItemIcon(item: KardLeafCustomFeatures.ToolbarItem): ImageVec
         KardLeafCustomFeatures.ToolbarItem.DRAWING -> Icons.Outlined.Palette
         KardLeafCustomFeatures.ToolbarItem.DATETIME -> Icons.Outlined.Alarm
         KardLeafCustomFeatures.ToolbarItem.SYMBOLS -> Icons.Outlined.TextFields
+        KardLeafCustomFeatures.ToolbarItem.TEMPLATE -> templateToolbarIcon
         KardLeafCustomFeatures.ToolbarItem.HEADING -> Icons.Outlined.Title
         KardLeafCustomFeatures.ToolbarItem.HEADING2 -> Icons.Outlined.TextIncrease
         KardLeafCustomFeatures.ToolbarItem.HEADING3 -> Icons.Outlined.TextDecrease
@@ -535,7 +531,6 @@ internal fun editorTopToolbarItemLabel(item: PrefsManager.EditorTopToolbarItemId
         PrefsManager.EditorTopToolbarItemId.EDIT -> localizedText("编辑", "Edit")
         PrefsManager.EditorTopToolbarItemId.KERNEL -> localizedText("内核选择", "Editor kernel")
         PrefsManager.EditorTopToolbarItemId.HISTORY -> localizedText("历史版本", "Version history")
-        PrefsManager.EditorTopToolbarItemId.PRIVACY -> localizedText("保护", "Protect")
         PrefsManager.EditorTopToolbarItemId.ARCHIVE -> localizedText("归档", "Archive")
         PrefsManager.EditorTopToolbarItemId.DELETE -> localizedText("删除", "Delete")
         PrefsManager.EditorTopToolbarItemId.MORE -> localizedText("更多", "More")
@@ -551,7 +546,6 @@ internal fun editorTopToolbarItemIcon(item: PrefsManager.EditorTopToolbarItemId)
         PrefsManager.EditorTopToolbarItemId.EDIT -> Icons.Outlined.Edit
         PrefsManager.EditorTopToolbarItemId.KERNEL -> Icons.Outlined.Code
         PrefsManager.EditorTopToolbarItemId.HISTORY -> Icons.Outlined.History
-        PrefsManager.EditorTopToolbarItemId.PRIVACY -> Icons.Outlined.Shield
         PrefsManager.EditorTopToolbarItemId.ARCHIVE -> Icons.Outlined.Inventory2
         PrefsManager.EditorTopToolbarItemId.DELETE -> Icons.Outlined.DeleteOutline
         PrefsManager.EditorTopToolbarItemId.MORE -> Icons.Outlined.MoreVert
@@ -669,7 +663,6 @@ internal fun selectionToolbarItemLabel(item: PrefsManager.SelectionToolbarItemId
         PrefsManager.SelectionToolbarItemId.ARCHIVE -> localizedText("归档", "Archive")
         PrefsManager.SelectionToolbarItemId.PROPERTIES -> localizedText("属性", "Properties")
         PrefsManager.SelectionToolbarItemId.SHARE -> localizedText("分享", "Share")
-        PrefsManager.SelectionToolbarItemId.PRIVACY -> localizedText("保护", "Protect")
         PrefsManager.SelectionToolbarItemId.DELETE -> localizedText("删除", "Delete")
     }
 
@@ -684,7 +677,6 @@ internal fun selectionToolbarItemIcon(item: PrefsManager.SelectionToolbarItemId)
         PrefsManager.SelectionToolbarItemId.ARCHIVE -> Icons.Outlined.Archive
         PrefsManager.SelectionToolbarItemId.PROPERTIES -> Icons.Outlined.Info
         PrefsManager.SelectionToolbarItemId.SHARE -> Icons.Outlined.Share
-        PrefsManager.SelectionToolbarItemId.PRIVACY -> Icons.Outlined.Lock
         PrefsManager.SelectionToolbarItemId.DELETE -> Icons.Outlined.Delete
     }
 
@@ -972,7 +964,6 @@ internal fun homeBottomToolbarItemLabel(itemId: PrefsManager.HomeBottomToolbarIt
         PrefsManager.HomeBottomToolbarItemId.IMAGES -> localizedText("图片", "Images")
         PrefsManager.HomeBottomToolbarItemId.ARCHIVE -> localizedText("归档", "Archive")
         PrefsManager.HomeBottomToolbarItemId.TRASH -> localizedText("废弃", "Trash")
-        PrefsManager.HomeBottomToolbarItemId.PRIVACY -> localizedText("隐私", "Privacy")
         PrefsManager.HomeBottomToolbarItemId.SETTINGS -> localizedText("设置", "Settings")
     }
 
@@ -993,7 +984,6 @@ internal fun homeBottomToolbarItemIcon(itemId: PrefsManager.HomeBottomToolbarIte
         PrefsManager.HomeBottomToolbarItemId.IMAGES -> Icons.Outlined.PhotoLibrary
         PrefsManager.HomeBottomToolbarItemId.ARCHIVE -> Icons.Outlined.Inventory2
         PrefsManager.HomeBottomToolbarItemId.TRASH -> Icons.Outlined.DeleteOutline
-        PrefsManager.HomeBottomToolbarItemId.PRIVACY -> Icons.Outlined.Shield
         PrefsManager.HomeBottomToolbarItemId.SETTINGS -> Icons.Outlined.Settings
     }
 
@@ -1075,6 +1065,7 @@ internal fun drawerItemLabel(itemId: PrefsManager.DrawerItemId): String =
         PrefsManager.DrawerItemId.RECENT -> localizedText("最近修改", "Recent")
         PrefsManager.DrawerItemId.TASKS -> localizedText("任务", "Tasks")
         PrefsManager.DrawerItemId.NEW_DRAWING -> localizedText("新建绘图", "New drawing")
+        PrefsManager.DrawerItemId.PRIVACY -> localizedText("隐私", "Privacy")
         PrefsManager.DrawerItemId.FAVORITES -> localizedText("收藏", "Favorites")
         PrefsManager.DrawerItemId.DRAFTS -> localizedText("速记", "Quick notes")
         PrefsManager.DrawerItemId.TAGS -> localizedText("标签", "Tags")
@@ -1085,7 +1076,6 @@ internal fun drawerItemLabel(itemId: PrefsManager.DrawerItemId): String =
         PrefsManager.DrawerItemId.RELATIONSHIP_GRAPH -> localizedText("关系", "Relations")
         PrefsManager.DrawerItemId.ARCHIVE -> localizedText("归档", "Archive")
         PrefsManager.DrawerItemId.TRASH -> localizedText("废弃", "Trash")
-        PrefsManager.DrawerItemId.PRIVACY -> localizedText("隐私", "Privacy")
         PrefsManager.DrawerItemId.ONBOARDING -> localizedText("介绍", "Intro")
         PrefsManager.DrawerItemId.SETTINGS -> localizedText("设置", "Settings")
     }
@@ -1096,6 +1086,7 @@ internal fun drawerItemIcon(itemId: PrefsManager.DrawerItemId): ImageVector =
         PrefsManager.DrawerItemId.RECENT -> Icons.Outlined.History
         PrefsManager.DrawerItemId.TASKS -> Icons.Outlined.Checklist
         PrefsManager.DrawerItemId.NEW_DRAWING -> Icons.Outlined.Palette
+        PrefsManager.DrawerItemId.PRIVACY -> Icons.Outlined.Lock
         PrefsManager.DrawerItemId.FAVORITES -> Icons.Outlined.StarBorder
         PrefsManager.DrawerItemId.DRAFTS -> Icons.Outlined.EditNote
         PrefsManager.DrawerItemId.TAGS -> Icons.Outlined.Sell
@@ -1106,7 +1097,6 @@ internal fun drawerItemIcon(itemId: PrefsManager.DrawerItemId): ImageVector =
         PrefsManager.DrawerItemId.RELATIONSHIP_GRAPH -> Icons.Outlined.Hub
         PrefsManager.DrawerItemId.ARCHIVE -> Icons.Outlined.Inventory2
         PrefsManager.DrawerItemId.TRASH -> Icons.Outlined.DeleteOutline
-        PrefsManager.DrawerItemId.PRIVACY -> Icons.Outlined.Shield
         PrefsManager.DrawerItemId.ONBOARDING -> Icons.AutoMirrored.Outlined.MenuBook
         PrefsManager.DrawerItemId.SETTINGS -> Icons.Outlined.Settings
     }

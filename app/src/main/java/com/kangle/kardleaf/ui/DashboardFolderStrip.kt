@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.border
@@ -243,16 +244,16 @@ internal fun buildFolderPagerPages(
         val currentPath = (currentFilter as? MainViewModel.NoteFilter.Label)?.name
             ?.let(::normalizeFolderPathForUi)
             .orEmpty()
-        if (currentPath.isBlank()) {
+        if (currentPath.isBlank() || FolderLock.inPrivateFolder(currentPath)) {
             emptyList()
         } else {
-            val parent = currentPath.substringBeforeLast("/", missingDelimiterValue = "")
+            val parent = FolderLock.parent(currentPath)
             val siblings = directChildFolders(normalizedLabels, parent, savedOrderFor)
             val siblingPages =
                 if (siblings.any { it.path == currentPath }) {
                     siblings
                 } else {
-                    val currentName = currentPath.substringAfterLast("/")
+                    val currentName = FolderLock.displayName(currentPath)
                     (siblings + FolderChipData(currentName, currentPath))
                         .distinctBy { it.path }
                         .sortedBy { it.name }
@@ -285,7 +286,8 @@ private fun buildFolderRows(
     savedOrderFor: (String) -> List<String>,
 ): List<FolderRow> {
     val normalizedLabels = labels.map { normalizeFolderPathForUi(it) }.filter { it.isNotBlank() }.distinct().sorted()
-    val currentSegments = normalizeFolderPathForUi(currentPath).split("/").filter { it.isNotBlank() }
+    val ancestors = generateSequence(normalizeFolderPathForUi(currentPath)) { FolderLock.parent(it) }
+        .takeWhile { it.isNotBlank() }.toList().asReversed()
     val rows = mutableListOf<FolderRow>()
 
     var parent = ""
@@ -293,12 +295,7 @@ private fun buildFolderRows(
     while (true) {
         val children = directChildFolders(normalizedLabels, parent, savedOrderFor)
         if (children.isEmpty()) break
-        val selectedPath =
-            if (depth < currentSegments.size) {
-                currentSegments.take(depth + 1).joinToString("/").takeIf { it.isNotBlank() }
-            } else {
-                null
-            }
+        val selectedPath = ancestors.getOrNull(depth)
         rows += FolderRow(parentPath = parent, children = children, selectedPath = selectedPath)
         if (selectedPath.isNullOrBlank()) break
         parent = selectedPath.orEmpty()
@@ -313,24 +310,18 @@ private fun directChildFolders(
     parent: String,
     savedOrderFor: (String) -> List<String>,
 ): List<FolderChipData> {
-    val prefix = parent.takeIf { it.isNotBlank() }?.let { "$it/" }.orEmpty()
     val orderIndex = savedOrderFor(parent).withIndex().associate { it.value to it.index }
     return labels
         .asSequence()
-        .filter { it.startsWith(prefix) && it != parent }
-        .map { path -> normalizeFolderPathForUi(path) }
-        .filter { path ->
-            val child = path.removePrefix(prefix)
-            child.isNotBlank() && !child.contains("/")
-        }
+        .filter { it.isNotBlank() && FolderLock.parent(it) == parent }
         .distinct()
         .sortedWith(
             compareBy<String> { path -> orderIndex[path] ?: Int.MAX_VALUE }
-                .thenBy { path -> path.substringAfterLast('/').lowercase() },
+                .thenBy { path -> FolderLock.displayName(path).lowercase() },
         )
         .map { path ->
             FolderChipData(
-                name = path.substringAfterLast('/'),
+                name = FolderLock.displayName(path),
                 path = path,
             )
         }

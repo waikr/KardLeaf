@@ -98,6 +98,7 @@ export function createEditorTheme(config: EditorThemeConfig): Extension {
   const fontSize = config.fontSize ?? 16;
   const lineHeight = config.lineHeight ?? 1.55;
   const letterSpacing = config.letterSpacing ?? 0;
+  const lineSpacing = config.lineSpacing ?? 0;
   const paragraphSpacing = config.paragraphSpacing ?? 8;
 
   return EditorView.theme(
@@ -107,7 +108,10 @@ export function createEditorTheme(config: EditorThemeConfig): Extension {
         backgroundColor: c.background,
         fontFamily,
         fontSize: `${fontSize}px`,
-        lineHeight: `${lineHeight}`,
+        lineHeight: lineSpacing ? `calc(${lineHeight}em + ${lineSpacing}px)` : `${lineHeight}`,
+        '--kl-line-height': `${lineHeight}`,
+        '--kl-line-extra': `${lineSpacing}px`,
+        '--kl-paragraph': `${paragraphSpacing}px`,
         letterSpacing: `${letterSpacing}px`,
         ...tableTokens,
       },
@@ -116,7 +120,6 @@ export function createEditorTheme(config: EditorThemeConfig): Extension {
       },
       '.cm-content': {
         caretColor: c.foreground,
-        paddingBottom: `${paragraphSpacing}px`,
       },
       '.cm-cursor, .cm-dropCursor': {
         borderLeftColor: c.foreground,

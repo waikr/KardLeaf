@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.data.database
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -11,19 +12,19 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface NoteDao {
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 0 AND isArchived = 0 ORDER BY isPinned DESC, lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 0 AND isArchived = 0 AND ${FolderLock.VISIBLE_SQL} ORDER BY isPinned DESC, lastModifiedMs DESC",
     )
-    fun getAllActiveNotes(): Flow<List<NoteEntity>>
+    fun getAllActiveNotes(includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 0 ORDER BY isPinned DESC, lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 0 AND ${FolderLock.VISIBLE_SQL} ORDER BY isPinned DESC, lastModifiedMs DESC",
     )
-    fun getAllNotesWithArchive(): Flow<List<NoteEntity>>
+    fun getAllNotesWithArchive(includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 1 ORDER BY lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 1 AND ${FolderLock.VISIBLE_SQL} ORDER BY lastModifiedMs DESC",
     )
-    fun getTrashedNotes(): Flow<List<NoteEntity>>
+    fun getTrashedNotes(includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Query(
         "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, '' AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 1",
@@ -31,27 +32,28 @@ interface NoteDao {
     suspend fun getTrashedNoteShellsSync(): List<NoteEntity>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isArchived = 1 AND isTrashed = 0 ORDER BY lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isArchived = 1 AND isTrashed = 0 AND ${FolderLock.VISIBLE_SQL} ORDER BY lastModifiedMs DESC",
     )
-    fun getArchivedNotes(): Flow<List<NoteEntity>>
+    fun getArchivedNotes(includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE folder = :folder AND isTrashed = 0 AND isArchived = 0 ORDER BY isPinned DESC, lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE folder = :folder AND isTrashed = 0 AND isArchived = 0 AND ${FolderLock.VISIBLE_SQL} ORDER BY isPinned DESC, lastModifiedMs DESC",
     )
-    fun getNotesByFolder(folder: String): Flow<List<NoteEntity>>
+    fun getNotesByFolder(folder: String, includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE (folder = :folder OR folder LIKE :folderPrefix) AND isTrashed = 0 AND isArchived = 0 ORDER BY isPinned DESC, lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE (folder = :folder OR folder LIKE :folderPrefix) AND isTrashed = 0 AND isArchived = 0 AND ${FolderLock.VISIBLE_SQL} ORDER BY isPinned DESC, lastModifiedMs DESC",
     )
     fun getNotesByFolderRecursive(
         folder: String,
         folderPrefix: String,
+        includePrivate: Boolean = false,
     ): Flow<List<NoteEntity>>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isFavorite = 1 AND isTrashed = 0 AND isArchived = 0 ORDER BY lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isFavorite = 1 AND isTrashed = 0 AND isArchived = 0 AND ${FolderLock.VISIBLE_SQL} ORDER BY lastModifiedMs DESC",
     )
-    fun getFavoriteNotes(): Flow<List<NoteEntity>>
+    fun getFavoriteNotes(includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Query("SELECT * FROM notes WHERE filePath = :filePath")
     suspend fun getNoteByPath(filePath: String): NoteEntity?
@@ -66,6 +68,9 @@ interface NoteDao {
         "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, '' AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE filePath = :recordKey OR recordId = :recordKey LIMIT 1",
     )
     suspend fun getNoteShellByRecordKey(recordKey: String): NoteEntity?
+
+    @Query("SELECT recordId FROM notes WHERE NOT ${FolderLock.PUBLIC_FOLDER_SQL}")
+    suspend fun getProtectedRecordIds(): List<String>
 
     @Query(
         "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, '' AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE filePath IN (:filePaths)",
@@ -100,6 +105,7 @@ interface NoteDao {
             :query AS matchedText
         FROM notes
         WHERE isTrashed = 0
+        AND ${FolderLock.VISIBLE_SQL}
         AND (
             title LIKE '%' || :likeQuery || '%' ESCAPE '\'
             OR content LIKE '%' || :likeQuery || '%' ESCAPE '\'
@@ -112,15 +118,16 @@ interface NoteDao {
         query: String,
         likeQuery: String,
         limit: Int,
+        includePrivate: Boolean = false,
     ): Flow<List<NoteSearchMatch>>
 
-    @Query("SELECT * FROM notes ORDER BY lastModifiedMs DESC")
-    fun getAllSearchableNotes(): Flow<List<NoteEntity>>
+    @Query("SELECT * FROM notes WHERE ${FolderLock.VISIBLE_SQL} ORDER BY lastModifiedMs DESC")
+    fun getAllSearchableNotes(includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, '' AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes ORDER BY lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, '' AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE ${FolderLock.VISIBLE_SQL} ORDER BY lastModifiedMs DESC",
     )
-    fun getAllSearchableNoteShells(): Flow<List<NoteEntity>>
+    fun getAllSearchableNoteShells(includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertNote(note: NoteEntity)
@@ -144,12 +151,12 @@ interface NoteDao {
     suspend fun getActiveFoldersSync(): List<String>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 0 AND isArchived = 0 ORDER BY isPinned DESC, lastModifiedMs DESC LIMIT :limit",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE isTrashed = 0 AND isArchived = 0 AND ${FolderLock.PUBLIC_FOLDER_SQL} ORDER BY isPinned DESC, lastModifiedMs DESC LIMIT :limit",
     )
     suspend fun getWidgetRecentNoteShells(limit: Int): List<NoteEntity>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE (folder = :folder OR folder LIKE :folderPrefix) AND isTrashed = 0 AND isArchived = 0 ORDER BY isPinned DESC, lastModifiedMs DESC LIMIT :limit",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE (folder = :folder OR folder LIKE :folderPrefix) AND isTrashed = 0 AND isArchived = 0 AND ${FolderLock.PUBLIC_FOLDER_SQL} ORDER BY isPinned DESC, lastModifiedMs DESC LIMIT :limit",
     )
     suspend fun getWidgetNoteShellsByFolder(
         folder: String,
@@ -325,48 +332,26 @@ interface NoteDao {
     @Query(
         """
         UPDATE notes
-        SET fileName = :fileName,
-            folder = :folder,
-            title = :title,
-            lastModifiedMs = :lastModifiedMs,
-            createdAtMs = :createdAtMs,
-            color = :color,
-            reminder = :reminder,
-            isPinned = :isPinned,
-            isFavorite = :isFavorite,
-            isArchived = :isArchived,
+        SET isArchived = :isArchived,
             isTrashed = :isTrashed,
-            deletedAtMs = :deletedAtMs,
-            firstImageReference = :firstImageReference,
-            yamlTags = :yamlTags
+            deletedAtMs = :deletedAtMs
         WHERE filePath = :filePath
         """,
     )
-    suspend fun updateNoteMetadata(
+    suspend fun updateArchiveAndTrashState(
         filePath: String,
-        fileName: String,
-        folder: String,
-        title: String,
-        lastModifiedMs: Long,
-        createdAtMs: Long,
-        color: Long,
-        reminder: Long?,
-        isPinned: Boolean,
-        isFavorite: Boolean,
         isArchived: Boolean,
         isTrashed: Boolean,
         deletedAtMs: Long?,
-        firstImageReference: String?,
-        yamlTags: String,
     )
 
     @Query("SELECT yamlTags FROM notes WHERE yamlTags != '' AND isTrashed = 0 AND isArchived = 0")
     fun getAllYamlTagRows(): Flow<List<String>>
 
     @Query(
-        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE yamlTags LIKE '%' || :needle || '%' AND isTrashed = 0 AND isArchived = 0 ORDER BY isPinned DESC, lastModifiedMs DESC",
+        "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, substr(contentPreview, 1, 200) AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE yamlTags LIKE '%' || :needle || '%' AND isTrashed = 0 AND isArchived = 0 AND ${FolderLock.VISIBLE_SQL} ORDER BY isPinned DESC, lastModifiedMs DESC",
     )
-    fun getNotesByYamlTag(needle: String): Flow<List<NoteEntity>>
+    fun getNotesByYamlTag(needle: String, includePrivate: Boolean = false): Flow<List<NoteEntity>>
 
     @Query(
         "SELECT filePath, recordId, fileName, folder, title, substr(contentPreview, 1, 200) AS contentPreview, '' AS content, lastModifiedMs, createdAtMs, color, reminder, isPinned, isFavorite, isArchived, isTrashed, deletedAtMs, firstImageReference, yamlTags FROM notes WHERE yamlTags LIKE '%' || :needle || '%' AND isTrashed = 0 AND isArchived = 0",

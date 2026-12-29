@@ -40,6 +40,29 @@ class EditorActionsMindMapTest {
     }
 
     @Test
+    fun avoidsHidingNodesInsideAnUnclosedCodeBlock() {
+        val content = "# 学习\n## 笔记\n### 思路\n## 示例\n```kotlin\nval n = 1"
+        val open = documentOf(content)
+        assertNull(addMindMapChild(open, 3, "新节点"))
+        assertNull(addMindMapSibling(open, 3, "新节点"))
+        assertNull(moveMindMapSubtreeToPosition(open, 1, 3, 0))
+        assertNull(moveMindMapSubtreeToPosition(open, 3, 0, 0))
+        assertNull(moveMindMapSubtree(open, 3, moveUp = true))
+        val safe = requireNotNull(addMindMapChild(open, 1, "新节点"))
+        assertEquals(5, documentOf(safe.content).nodes.size)
+
+        val closed = documentOf("$content\n```")
+        val moved = requireNotNull(moveMindMapSubtreeToPosition(closed, 1, 3, 0))
+        assertEquals(listOf("学习", "示例", "笔记", "思路"), documentOf(moved.content).nodes.map { it.text })
+    }
+
+    @Test
+    fun codeFenceWithTrailingTextDoesNotCloseTheBlock() {
+        val content = "# 根\n~~~md\n~~~text\n## 代码示例\n~~~  \n## 真节点"
+        assertEquals(listOf("根", "真节点"), documentOf(content).nodes.map { it.text })
+    }
+
+    @Test
     fun keepsHashCharactersUnlessClosingHashIsSeparated() {
         assertEquals("C#", documentOf("# C#\n").root.text)
         assertEquals("C##", documentOf("# C##\n").root.text)

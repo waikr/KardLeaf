@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -203,14 +204,14 @@ internal fun dashboardTitle(filter: MainViewModel.NoteFilter): String =
         is MainViewModel.NoteFilter.Favorites -> localizedText("收藏", "Favorites")
         is MainViewModel.NoteFilter.QuickNotes -> localizedText("速记", "Quick notes")
         is MainViewModel.NoteFilter.Random -> localizedText("随机", "Random")
-        is MainViewModel.NoteFilter.Label -> filter.name.substringAfterLast("/").ifBlank { localizedText("文件夹", "Folder") }
+        is MainViewModel.NoteFilter.Label -> FolderLock.displayName(filter.name).ifBlank { localizedText("文件夹", "Folder") }
         is MainViewModel.NoteFilter.YamlTag -> "#${filter.name}"
         is MainViewModel.NoteFilter.Archive -> localizedText("归档", "Archive")
         is MainViewModel.NoteFilter.Trash -> localizedText("废弃", "Trash")
     }
 
 internal fun dashboardTitleForPath(path: String): String =
-    path.substringAfterLast("/").ifBlank { localizedText("全部笔记", "All notes") }
+    FolderLock.displayName(path).ifBlank { localizedText("全部笔记", "All notes") }
 
 internal data class KardLeafBottomToolbarItem<T>(
     val id: T,
@@ -370,8 +371,9 @@ internal fun homeBottomToolbarItemAvailable(
     return when (itemId) {
         PrefsManager.HomeBottomToolbarItemId.NEW_NOTE,
         PrefsManager.HomeBottomToolbarItemId.NEW_DRAFT,
-        PrefsManager.HomeBottomToolbarItemId.NEW_DRAWING,
-        PrefsManager.HomeBottomToolbarItemId.NEW_FOLDER -> !isReadonlyList
+        PrefsManager.HomeBottomToolbarItemId.NEW_DRAWING -> !isReadonlyList
+        PrefsManager.HomeBottomToolbarItemId.NEW_FOLDER ->
+            !isReadonlyList && !(currentFilter is MainViewModel.NoteFilter.Label && FolderLock.inPrivateFolder(currentFilter.name))
         else -> true
     }
 }

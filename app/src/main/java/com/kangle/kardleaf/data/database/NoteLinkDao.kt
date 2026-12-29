@@ -30,8 +30,8 @@ interface NoteLinkDao {
     )
     suspend fun getBacklinksSync(recordId: String, path: String): List<NoteLinkEntity>
 
-    @Query("SELECT * FROM note_links WHERE targetNormalized = :targetNormalized ORDER BY sourcePath ASC, startOffset ASC")
-    suspend fun getLinksToNormalized(targetNormalized: String): List<NoteLinkEntity>
+    @Query("SELECT * FROM note_links WHERE targetNormalized IN (:targets)")
+    suspend fun getLinksToNormalized(targets: List<String>): List<NoteLinkEntity>
 
     @Query("SELECT * FROM note_links ORDER BY sourcePath ASC, startOffset ASC")
     suspend fun getAllSync(): List<NoteLinkEntity>

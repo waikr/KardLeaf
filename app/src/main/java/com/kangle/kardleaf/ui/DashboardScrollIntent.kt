@@ -18,7 +18,6 @@ internal enum class DashboardScrollReason {
     VAULT_SWITCH_REFRESH,
     RESUME_REFRESH,
     EXTERNAL_OBSERVER,
-    WEBDAV_REFRESH,
     SORT_CHANGED,
 }
 
@@ -32,7 +31,6 @@ enum class NoteRefreshReason {
     VAULT_SWITCH_REFRESH,
     RESUME_REFRESH,
     EXTERNAL_OBSERVER,
-    WEBDAV_REFRESH,
 }
 
 internal data class DashboardScrollIntent(

@@ -256,11 +256,11 @@ fun TaskListScreen(
     var taskGroupFilter by remember {
         mutableStateOf<MainViewModel.NoteFilter>(MainViewModel.NoteFilter.All)
     }
-    val markdownTasks by remember(taskDao, showMarkdownTasks) {
+    val markdownTasks by remember(noteRepository, showMarkdownTasks) {
         if (!showMarkdownTasks) {
             flowOf(emptyList<MarkdownTaskItem>())
         } else {
-            taskDao.observeMarkdownTaskSources().map { sources ->
+            noteRepository.markdownTaskSources().map { sources ->
                 withContext(Dispatchers.Default) {
                     val startMs = SystemClock.elapsedRealtime()
                     val parsed = MarkdownTaskParserCache.parse(sources)

@@ -19,7 +19,6 @@ abstract class AppDatabase : RoomDatabase() {
 
     abstract fun noteHistoryDao(): NoteHistoryDao
 
-    abstract fun privacyNoteDao(): PrivacyNoteDao
 
     abstract fun noteRemarkDao(): NoteRemarkDao
 

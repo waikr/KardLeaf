@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.data.database
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -59,14 +60,15 @@ interface NoteHistoryDao {
         """
         SELECT id, noteId, title, substr(content, 1, 200) AS content, savedAtMs
         FROM note_history
-        WHERE title LIKE '%' || :likeQuery || '%' ESCAPE '\' OR content LIKE '%' || :likeQuery || '%' ESCAPE '\'
-        ORDER BY savedAtMs DESC
+        WHERE ${FolderLock.VISIBLE_RECORD_SQL} AND (title LIKE '%' || :likeQuery || '%' ESCAPE '\' OR content LIKE '%' || :likeQuery || '%' ESCAPE '\'
+        ) ORDER BY savedAtMs DESC
         LIMIT :limit
         """,
     )
     fun searchHistoryPreview(
         likeQuery: String,
         limit: Int,
+        includePrivate: Boolean = false,
     ): Flow<List<NoteHistoryEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -104,6 +106,9 @@ interface NoteHistoryDao {
     @Query("SELECT DISTINCT noteId FROM note_history")
     suspend fun getAllHistoryNoteIds(): List<String>
 
+    @Query("SELECT DISTINCT noteId FROM note_history WHERE noteId IN (:keys)")
+    suspend fun getHistoryNoteIds(keys: List<String>): List<String>
+
     @Query(
         """
         WITH mapped_history AS (
@@ -114,7 +119,7 @@ interface NoteHistoryDao {
                 h.savedAtMs,
                 COALESCE(note_by_path.title, note_by_record.title) AS noteTitle,
                 COALESCE(note_by_path.contentPreview, note_by_record.contentPreview) AS notePreview
-            FROM note_history h
+            FROM (SELECT * FROM note_history WHERE ${FolderLock.VISIBLE_RECORD_SQL}) h
             LEFT JOIN notes note_by_path ON note_by_path.filePath = h.noteId
             LEFT JOIN notes note_by_record ON note_by_record.recordId = h.noteId
                 AND note_by_path.filePath IS NULL
@@ -149,7 +154,7 @@ interface NoteHistoryDao {
         ORDER BY MAX(mh_outer.savedAtMs) DESC, mh_outer.noteId ASC
         """,
     )
-    suspend fun getHistoryNoteSummaries(): List<NoteRecordSummary>
+    suspend fun getHistoryNoteSummaries(includePrivate: Boolean = false): List<NoteRecordSummary>
 
     @Query(
         """

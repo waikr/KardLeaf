@@ -1,17 +1,18 @@
 package com.kangle.kardleaf.ui
 
-import android.app.Activity
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.Canvas
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
@@ -23,27 +24,27 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
@@ -65,17 +66,22 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.zIndex
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -83,10 +89,13 @@ import com.kangle.kardleaf.data.repository.PrefsManager
 import com.kangle.kardleaf.data.utils.KardLeafLog
 import com.kangle.kardleaf.ui.editor.MindMapDocument
 import com.kangle.kardleaf.ui.editor.MindMapNode
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 @Composable
 internal fun MarkdownMindMapScreen(
@@ -153,7 +162,7 @@ internal fun MarkdownMindMapScreen(
     var titleDraft by remember(displayTitle, document?.root?.text) {
         mutableStateOf(displayTitle.ifBlank { document?.root?.text.orEmpty() })
     }
-    var showOutline by remember(document?.content) { mutableStateOf(false) }
+    var showOutline by remember { mutableStateOf(false) }
     var outlineSelectionIndex by remember(document?.content) { mutableStateOf<Int?>(null) }
     val toolbarIconTint = if (isDark) {
         androidx.compose.ui.graphics.Color(0xFFE1E5E8)
@@ -210,7 +219,10 @@ internal fun MarkdownMindMapScreen(
         }
     }
 
-    BackHandler { dismissMindMap(returnToHome = true) }
+    fun navigateBack() {
+        if (showOutline) showOutline = false else dismissMindMap(returnToHome = true)
+    }
+    BackHandler { navigateBack() }
     DisposableEffect(activity) {
         onDispose {
             resetOrientationForExit("dispose")
@@ -236,10 +248,10 @@ internal fun MarkdownMindMapScreen(
                             .height(48.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(onClick = { dismissMindMap(returnToHome = true) }) {
+                        IconButton(onClick = ::navigateBack) {
                             Icon(
                                 Icons.AutoMirrored.Outlined.ArrowBack,
-                                contentDescription = "关闭思维导图",
+                                contentDescription = if (showOutline) "返回导图" else "关闭思维导图",
                                 tint = toolbarIconTint,
                             )
                         }
@@ -251,7 +263,12 @@ internal fun MarkdownMindMapScreen(
                                 .weight(1f)
                                 .clickable(onClick = ::openTitleEditor),
                         )
-                        IconButton(onClick = { showOutline = !showOutline }) {
+                        IconButton(
+                            enabled = document != null,
+                            onClick = {
+                                if (showOutline) showOutline = false else requestExit { showOutline = true }
+                            },
+                        ) {
                             Icon(
                                 Icons.Outlined.FormatListBulleted,
                                 contentDescription = if (showOutline) "关闭大纲" else "打开大纲",
@@ -335,14 +352,12 @@ internal fun MarkdownMindMapScreen(
                 if (showOutline && document != null) {
                     MindMapOutlinePanel(
                         nodes = document.nodes,
-                        onClose = { showOutline = false },
                         onNodeClick = { index ->
                             outlineSelectionIndex = index
                             showOutline = false
                         },
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .fillMaxHeight()
+                            .fillMaxSize()
                             .zIndex(2f),
                     )
                 }
@@ -386,97 +401,83 @@ internal fun MarkdownMindMapScreen(
 @Composable
 private fun MindMapOutlinePanel(
     nodes: List<MindMapNode>,
-    onClose: () -> Unit,
     onNodeClick: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val branches = remember(nodes) { nodes.mapNotNull { it.parentIndex }.toSet() }
     var collapsed by remember(nodes) { mutableStateOf(emptySet<Int>()) }
-    val childrenByParent = remember(nodes) { nodes.groupBy { it.parentIndex } }
-    val scrollState = rememberScrollState()
-
-    fun isHidden(node: MindMapNode): Boolean {
-        var parentIndex = node.parentIndex
-        while (parentIndex != null) {
-            if (parentIndex in collapsed) return true
-            parentIndex = nodes.getOrNull(parentIndex)?.parentIndex
+    val visible = remember(nodes, collapsed) {
+        var hiddenBelow = Int.MAX_VALUE
+        nodes.filter { node ->
+            if (node.depth > hiddenBelow) false else {
+                hiddenBelow = if (node.index in collapsed) node.depth else Int.MAX_VALUE
+                true
+            }
         }
-        return false
     }
-
-    Surface(
-        modifier = modifier
-            .width(300.dp)
-            .clip(MaterialTheme.shapes.large)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large),
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 4.dp,
-    ) {
-        Column(Modifier.fillMaxSize()) {
+    val colors = MaterialTheme.colorScheme
+    Surface(modifier, color = colors.surface) {
+        Column {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .padding(start = 16.dp, end = 4.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Outlined.AccountTree, contentDescription = null, modifier = Modifier.size(20.dp))
-                Text(
-                    text = "大纲",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(start = 8.dp),
-                )
+                Text("大纲 · ${nodes.size} 个节点", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Outlined.Close, contentDescription = "关闭大纲")
+                if (branches.isNotEmpty()) {
+                    TextButton(onClick = {
+                        collapsed = if (collapsed.isEmpty()) branches else emptySet()
+                    }) { Text(if (collapsed.isEmpty()) "全部折叠" else "全部展开") }
                 }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(scrollState)
-                    .padding(vertical = 6.dp),
-            ) {
-                nodes.forEach { node ->
-                    if (!isHidden(node)) {
-                        val hasChildren = childrenByParent[node.index].orEmpty().isNotEmpty()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onNodeClick(node.index) }
-                                .padding(end = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Spacer(Modifier.width((node.depth * 16).dp))
-                            if (hasChildren) {
-                                IconButton(
-                                    onClick = {
-                                        collapsed = if (node.index in collapsed) {
-                                            collapsed - node.index
-                                        } else {
-                                            collapsed + node.index
-                                        }
-                                    },
-                                    modifier = Modifier.size(32.dp),
-                                ) {
-                                    Icon(
-                                        if (node.index in collapsed) Icons.Outlined.ChevronRight else Icons.Outlined.ExpandMore,
-                                        contentDescription = if (node.index in collapsed) "展开子节点" else "折叠子节点",
-                                        modifier = Modifier.size(18.dp),
-                                    )
+            HorizontalDivider(color = colors.outlineVariant)
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(visible, key = { it.index }) { node ->
+                    val folded = node.index in collapsed
+                    val depth = node.depth
+                    val indent = depth.coerceAtMost(7)
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable { onNodeClick(node.index) }
+                            .heightIn(min = if (depth == 0) 64.dp else 48.dp)
+                            .drawBehind {
+                                repeat(indent) { level ->
+                                    val x = (28 + level * 18).dp.toPx()
+                                    drawLine(colors.outlineVariant, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
                                 }
-                            } else {
-                                Spacer(Modifier.size(32.dp))
                             }
-                            Text(
-                                text = node.text,
-                                style = if (node.depth == 0) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(vertical = 8.dp),
-                            )
+                            .padding(start = (4 + indent * 18).dp, end = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (node.index in branches) {
+                            IconButton(onClick = {
+                                collapsed = if (folded) collapsed - node.index else collapsed + node.index
+                            }) {
+                                Icon(
+                                    if (folded) Icons.Outlined.ChevronRight else Icons.Outlined.ExpandMore,
+                                    contentDescription = if (folded) "展开子节点" else "折叠子节点",
+                                    tint = colors.primary,
+                                )
+                            }
+                        } else {
+                            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                                Spacer(Modifier.size(6.dp).background(colors.outline, CircleShape))
+                            }
                         }
+                        if (depth > indent) {
+                            Text("L$depth", Modifier.padding(end = 6.dp), color = colors.outline, style = MaterialTheme.typography.labelSmall)
+                        }
+                        Text(
+                            node.text,
+                            modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                            style = when (depth) {
+                                0 -> MaterialTheme.typography.titleLarge
+                                1 -> MaterialTheme.typography.titleMedium
+                                else -> MaterialTheme.typography.bodyMedium
+                            },
+                            fontWeight = if (depth < 2) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (depth == 0) colors.primary else colors.onSurface,
+                        )
                     }
                 }
             }
@@ -560,7 +561,11 @@ private fun MarkdownMindMapWebView(
     onNodeDelete: (nodeIndex: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var export by remember { mutableStateOf<MindMapExport?>(null) }
+    export?.let { MindMapExportPreview(it) { export = null } }
     val currentOnNodeMove = rememberUpdatedState(onNodeMove)
+    val documentContext = LocalContext.current.applicationContext
+    val backgroundPrefs = remember { PrefsManager(documentContext) }
     val currentOnThemeChange = rememberUpdatedState(onThemeChange)
     val currentOnUndo = rememberUpdatedState(onUndo)
     val currentOnRedo = rememberUpdatedState(onRedo)
@@ -589,9 +594,8 @@ private fun MarkdownMindMapWebView(
                 overScrollMode = View.OVER_SCROLL_NEVER
                 isFocusable = true
                 isFocusableInTouchMode = true
-                isLongClickable = true
+                isLongClickable = false
                 isHapticFeedbackEnabled = true
-                setOnLongClickListener { true }
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = false
                 settings.cacheMode = WebSettings.LOAD_NO_CACHE
@@ -729,6 +733,14 @@ private fun MarkdownMindMapWebView(
                         }
 
                         @JavascriptInterface
+                        fun backgroundKey(): String = backgroundPrefs.getMindMapBackground()
+
+                        @JavascriptInterface
+                        fun onBackgroundChange(key: String) {
+                            state.postIfActive("background") { backgroundPrefs.saveMindMapBackground(key) }
+                        }
+
+                        @JavascriptInterface
                         fun onThemeChange(themeKey: String) {
                             state.postIfActive("theme-change") {
                                 currentOnThemeChange.value(themeKey)
@@ -786,15 +798,13 @@ private fun MarkdownMindMapWebView(
                         }
 
                         @JavascriptInterface
-                        fun onExportImage() {
-                            KardLeafLog.d(
-                                MIND_MAP_GESTURE_TRACE_TAG,
-                                "bridge export received pageReady=${state.pageReady} released=${state.released} " +
-                                    "webViewPresent=${state.webView != null}",
-                            )
-                            state.postIfActive("export") {
-                                state.webView?.let(::exportMindMapImage)
-                            }
+                        fun onExportImage(encoded: String) {
+                            // JavascriptInterface runs off the UI thread.
+                            val preview = runCatching {
+                                val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                                MindMapExport(bytes, requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size)))
+                            }.getOrElse { MindMapExport() }
+                            state.postIfActive("export") { export = preview }
                         }
 
                         @JavascriptInterface
@@ -975,7 +985,6 @@ private fun MarkdownMindMapWebView(
             webView.stopLoading()
             webView.removeJavascriptInterface(MIND_MAP_BRIDGE_NAME)
             webView.webChromeClient = null
-            webView.setOnLongClickListener(null)
             webView.webViewClient = WebViewClient()
             webView.removeAllViews()
             (webView.parent as? ViewGroup)?.removeView(webView)
@@ -1139,63 +1148,64 @@ private fun applyPendingMindMapUpdate(
     }
 }
 
-private fun exportMindMapImage(webView: WebView) {
-    val context = webView.context
-    val restoreScript = "window.KardLeafMindMapRestoreExport && window.KardLeafMindMapRestoreExport();"
-    KardLeafLog.d(
-        MIND_MAP_GESTURE_TRACE_TAG,
-        "export start webView=${webView.width}x${webView.height} measured=${webView.measuredWidth}x${webView.measuredHeight} " +
-            "pageScale=${webView.scale} visibility=${webView.visibility}",
-    )
-    val capture = {
-        KardLeafLog.d(
-            MIND_MAP_GESTURE_TRACE_TAG,
-            "export capture webView=${webView.width}x${webView.height} measured=${webView.measuredWidth}x${webView.measuredHeight}",
-        )
-        val bitmap = runCatching {
-            Bitmap.createBitmap(webView.width, webView.height, Bitmap.Config.ARGB_8888)
-        }.getOrNull()
-        if (bitmap != null) {
-            try {
-                webView.draw(Canvas(bitmap))
-                val file = File(
-                    context.cacheDir,
-                    "shared_notes/mind_map_${System.currentTimeMillis()}.png",
-                ).apply { parentFile?.mkdirs() }
-                runCatching {
-                    file.outputStream().use { output ->
-                        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
-                    }
-                    val uri = FileProvider.getUriForFile(
-                        context,
-                        "${context.packageName}.fileprovider",
-                        file,
-                    )
-                    val sendIntent = Intent(Intent.ACTION_SEND)
-                        .setType("image/png")
-                        .putExtra(Intent.EXTRA_STREAM, uri)
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    val chooser = Intent.createChooser(sendIntent, "导出思维导图")
-                    if (context !is Activity) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(chooser)
-                }.onFailure {
-                    KardLeafLog.e(MIND_MAP_GESTURE_TRACE_TAG, "mind map image export failed", it)
-                    file.delete()
-                    context.showToast("思维导图导出失败")
+private class MindMapExport(val bytes: ByteArray = byteArrayOf(), val bitmap: Bitmap? = null)
+
+@Composable
+private fun MindMapExportPreview(image: MindMapExport, close: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf(if (image.bitmap == null) "生成图片失败，请重试" else "") }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
+        if (uri != null) scope.launch {
+            busy = true
+            status = runCatching {
+                withContext(Dispatchers.IO) {
+                    requireNotNull(context.contentResolver.openOutputStream(uri)).use { it.write(image.bytes) }
                 }
-            } finally {
-                bitmap.recycle()
-            }
-        } else {
-            KardLeafLog.e(MIND_MAP_GESTURE_TRACE_TAG, "mind map image export skipped: invalid WebView size")
-            context.showToast("思维导图导出失败")
+                "图片已保存"
+            }.getOrElse { "保存失败，请重新选择位置" }
+            busy = false
         }
-        webView.evaluateJavascript(restoreScript, null)
     }
-    webView.evaluateJavascript(
-        "window.KardLeafMindMapPrepareExport && window.KardLeafMindMapPrepareExport();",
-    ) {
-        webView.post { capture() }
+    Dialog(onDismissRequest = { if (!busy) close() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = close, enabled = !busy) {
+                        Icon(Icons.Outlined.Close, contentDescription = "关闭预览")
+                    }
+                    Text("图片预览", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    if (image.bitmap != null) {
+                        TextButton(enabled = !busy, onClick = {
+                            scope.launch {
+                                busy = true
+                                runCatching {
+                                    val file = withContext(Dispatchers.IO) {
+                                        val dir = File(context.cacheDir, "shared_notes").apply { mkdirs() }
+                                        File.createTempFile("mind_map_", ".png", dir).apply { writeBytes(image.bytes) }
+                                    }
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                    val send = Intent(Intent.ACTION_SEND).setType("image/png")
+                                        .putExtra(Intent.EXTRA_STREAM, uri)
+                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    context.startActivity(Intent.createChooser(send, "分享思维导图"))
+                                }.onFailure { status = "分享失败，请重试" }
+                                busy = false
+                            }
+                        }) { Text("分享") }
+                        TextButton(enabled = !busy, onClick = {
+                            runCatching { save.launch("思维导图_${System.currentTimeMillis()}.png") }
+                                .onFailure { status = "无法打开文件选择器" }
+                        }) { Text("保存") }
+                    }
+                }
+                if (status.isNotEmpty()) Text(status, Modifier.padding(16.dp))
+                image.bitmap?.let { bitmap ->
+                    Box(Modifier.fillMaxSize().clipToBounds()) { ZoomableImage(bitmap) }
+                }
+            }
+        }
     }
 }
 
@@ -1317,12 +1327,15 @@ html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background:
 #themeMenu, #themeMenu:active { color: ${if (isDark) "#ffffff" else "#000000"}; background: transparent; }
 .trashIcon { fill: currentColor !important; stroke: none !important; }
 #themeOptions { position: fixed; left: 0; top: 0; z-index: 1000; display: none; min-width: 126px; padding: 5px; border: 1px solid rgba(100, 130, 160, .25); border-radius: 12px; background: var(--float); box-shadow: 0 8px 26px rgba(20, 80, 140, .2); pointer-events: auto; }
-#themeOptions.open { display: grid; gap: 2px; }
+#themeOptions.open { display: block; padding: 12px; max-height: calc(100vh - 76px); overflow-y: auto; }
+.themeLabel { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.themeRow { display: flex; gap: 6px; margin-bottom: 14px; }
+#backgrounds { display: grid; grid-template-columns: repeat(4, 42px); gap: 6px; }
+.swatch { border: 1px solid rgba(128,128,128,.4); height: 36px; border-radius: 9px; }
+.swatch.active { outline: 2px solid var(--primary); outline-offset: 1px; }
 .themeOption { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--text); font-size: 12px; text-align: left; white-space: nowrap; }
 .themeOption:active, .themeOption.active { background: var(--primary2); color: var(--primary); }
 #actionBar .danger { color: ${if (isDark) "#ff9a9a" else "#c62828"}; }
-#zoomToast { position: fixed; left: 50%; bottom: calc(62px + var(--ime-bottom, 0px)); z-index: 7; display: none; transform: translateX(-50%); padding: 6px 10px; border-radius: 10px; background: rgba(0, 0, 0, .52); color: #ffffff; font-size: 12px; font-weight: 700; line-height: 1; pointer-events: none; }
-#zoomToast.visible { display: block; }
 #stage { width: 100%; height: 100%; touch-action: none; }
 svg { width: 100%; height: 100%; display: block; }
 .link { fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.2; stroke-opacity: .9; }
@@ -1333,8 +1346,8 @@ svg { width: 100%; height: 100%; display: block; }
 .node.dragging { opacity: .78; cursor: grabbing; }
 .node text { font-size: 14px; font-weight: 650; pointer-events: none; }
 .node.root text { font-size: 15px; font-weight: 700; }
-.nodeEditor { width: 100%; height: 100%; padding: 0 14px; border: 2px solid var(--primary); border-radius: 16px; outline: none; background: transparent; font: 650 14px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-align: left; -webkit-user-select: text; user-select: text; }
-.node.root .nodeEditor { border-radius: 20px; font-size: 15px; font-weight: 700; text-align: center; }
+.nodeEditor { width: 100%; height: 100%; padding: 0 14px; border: 0; border-radius: 0; outline: none; appearance: none; background: transparent; font: 650 14px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-align: center; -webkit-user-select: text; user-select: text; }
+.node.root .nodeEditor { font-size: 15px; font-weight: 700; text-align: center; }
 .halo { fill: none; stroke-width: 1.8; opacity: .95; }
 .nodeControl { cursor: pointer; }
 .nodeControl circle { stroke-width: 2; }
@@ -1342,7 +1355,6 @@ svg { width: 100%; height: 100%; display: block; }
 </style>
 </head>
 <body>
-<div id="zoomToast" role="status" aria-live="polite"></div>
 <div id="actionBar">
   <div id="globalActions">
     <button class="toolBtn iconBtn layoutBtn" id="layoutToggle" aria-label="切换为双向布局" title="当前为单向布局，点击切换为双向布局" data-mode="side">
@@ -1364,14 +1376,19 @@ svg { width: 100%; height: 100%; display: block; }
     <button class="toolBtn iconBtn" id="exportImage" aria-label="导出图片" title="导出思维导图图片"><svg class="actionIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0-11 4 4m-4-4L8 7M5 13v6h14v-6"/></svg></button>
   </div>
   <div id="nodeActions">
-    <button class="nodeAction" data-action="addSibling" aria-label="添加同级节点" title="添加同级节点" disabled><svg class="actionIcon suppliedActionIcon" viewBox="0 0 48 48" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M8 24H25.5"/><circle cx="36" cy="24" r="10"/><path d="M36 19.5V28.5M31.5 24H40.5"/></g><circle cx="7.5" cy="24" r="3.8" fill="currentColor" stroke="none"/></svg></button>
-    <button class="nodeAction" data-action="addChild" aria-label="添加子节点" title="添加子节点" disabled><svg class="actionIcon suppliedActionIcon" viewBox="0 0 48 48" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9H33"/><path d="M12 9V29H24"/><circle cx="35" cy="29" r="10"/><path d="M35 24.5V33.5M30.5 29H39.5"/></g><circle cx="36.5" cy="9" r="3.8" fill="currentColor" stroke="none"/></svg></button>
+    <button class="nodeAction" data-action="addSibling" aria-label="添加子节点" title="添加子节点" disabled><svg class="actionIcon suppliedActionIcon" viewBox="0 0 48 48" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M8 24H25.5"/><circle cx="36" cy="24" r="10"/><path d="M36 19.5V28.5M31.5 24H40.5"/></g><circle cx="7.5" cy="24" r="3.8" fill="currentColor" stroke="none"/></svg></button>
+    <button class="nodeAction" data-action="addChild" aria-label="添加同级节点" title="添加同级节点" disabled><svg class="actionIcon suppliedActionIcon" viewBox="0 0 48 48" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9H33"/><path d="M12 9V29H24"/><circle cx="35" cy="29" r="10"/><path d="M35 24.5V33.5M30.5 29H39.5"/></g><circle cx="36.5" cy="9" r="3.8" fill="currentColor" stroke="none"/></svg></button>
     <button class="nodeAction danger" data-action="delete" aria-label="删除节点" title="删除节点" disabled><svg class="actionIcon trashIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 9v10H8V9h8m-1.5-6h-5l-1 1H5v2h14V4h-3.5l-1-1zM18 7H6v12c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7z"/></svg></button>
   </div>
 </div>
-<div id="themeOptions" aria-label="节点主题选项">
-  <button class="themeOption" data-theme="xmind">XMind</button>
-  <button class="themeOption" data-theme="plain">默认</button>
+<div id="themeOptions" aria-label="导图主题">
+  <div class="themeLabel">节点主题</div>
+  <div class="themeRow">
+    <button class="themeOption" data-theme="plain">默认</button>
+    <button class="themeOption" data-theme="xmind">彩色</button>
+  </div>
+  <div class="themeLabel">背景主题 · <span id="backgroundName"></span></div>
+  <div id="backgrounds"></div>
 </div>
 <div id="stage"><svg id="svg"><g id="viewport"><g id="links"></g><g id="dropIndicator"></g><g id="nodes"></g></g></svg></div>
 <script>
@@ -1391,8 +1408,6 @@ const layoutToggle = document.getElementById('layoutToggle');
 const collapseAllBtn = document.getElementById('collapseAll');
 const undoBtn = document.getElementById('undo');
 const redoBtn = document.getElementById('redo');
-const zoomToast = document.getElementById('zoomToast');
-let zoomToastHideTimer = 0;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let nativeImeInset = null;
 let lastImeTrace = '';
@@ -1449,19 +1464,44 @@ function updateHistoryButtons(canUndo, canRedo) {
   redoBtn.setAttribute('aria-disabled', String(!canRedo));
 }
 window.KardLeafMindMapSetHistory = updateHistoryButtons;
+const backgrounds = {
+  auto: ['跟随系统', isDark ? '#101418' : '#f7fbff'],
+  white: ['纯白', '#ffffff'], gray: ['浅灰', '#eef0f3'], cream: ['米黄', '#fff6df'],
+  green: ['薄荷绿', '#e3f4e8'], blue: ['浅蓝', '#deedff'], pink: ['樱粉', '#fce7ee'], dark: ['深灰', '#252931'],
+};
+function applyBackground(key) {
+  if (!Object.prototype.hasOwnProperty.call(backgrounds, key)) key = 'auto';
+  const [name, color] = backgrounds[key];
+  document.documentElement.style.setProperty('--bg', color);
+  document.getElementById('backgroundName').textContent = name;
+  document.querySelectorAll('.swatch').forEach(button => {
+    button.classList.toggle('active', button.dataset.background === key);
+    button.setAttribute('aria-pressed', String(button.dataset.background === key));
+  });
+}
+Object.entries(backgrounds).forEach(([key, [name, color]]) => {
+  const button = document.createElement('button');
+  button.className = 'swatch';
+  button.dataset.background = key;
+  button.style.background = color;
+  button.title = name;
+  button.setAttribute('aria-label', name);
+  document.getElementById('backgrounds').appendChild(button);
+});
+applyBackground(window.KardLeafMindMap?.backgroundKey?.());
 function updateThemeMenu() {
   themeOptions.querySelectorAll('.themeOption').forEach(option => {
     option.classList.toggle('active', option.dataset.theme === activeThemeKey);
   });
-  themeMenu.setAttribute('aria-label', '节点主题：' + activeTheme.label);
-  themeMenu.title = '节点主题：' + activeTheme.label;
+  themeMenu.setAttribute('aria-label', '节点与背景主题：' + activeTheme.label);
+  themeMenu.title = '节点与背景主题：' + activeTheme.label;
 }
 function applyNodeTheme(key) {
   const next = MIND_MAP_THEMES[key];
   if (!next) return;
+  finishRenameForViewChange();
   activeThemeKey = key;
   activeTheme = next;
-  document.documentElement.style.setProperty('--bg', activeTheme.backgroundColor || (isDark ? '#101418' : '#f7fbff'));
   if (root) {
     root.color = activeTheme.rootColor;
     root.accent = activeTheme.nodeBorderColor || activeTheme.rootColor;
@@ -1497,7 +1537,12 @@ themeOptions.addEventListener('pointerup', event => {
   event.stopPropagation();
   let option = event.target;
   while (option && option !== themeOptions && option.tagName !== 'BUTTON') option = option.parentNode;
-  if (option && option !== themeOptions) applyNodeTheme(option.dataset.theme);
+  if (!option || option === themeOptions) return;
+  if (option.dataset.background) {
+    applyBackground(option.dataset.background);
+    window.KardLeafMindMap?.onBackgroundChange?.(option.dataset.background);
+    themeOptions.classList.remove('open');
+  } else applyNodeTheme(option.dataset.theme);
 });
 document.addEventListener('pointerdown', event => {
   if (!themeControl.contains(event.target) && !themeOptions.contains(event.target)) themeOptions.classList.remove('open');
@@ -1513,28 +1558,68 @@ function positionThemeOptions() {
 }
 window.addEventListener('resize', positionThemeOptions);
 if (window.visualViewport) window.visualViewport.addEventListener('resize', positionThemeOptions);
-window.KardLeafMindMapPrepareExport = function() {
-  const bounds = visibleNodes.length ? mapBounds() : null;
-  traceDrag(
-    'export-prepare scale=' + scale.toExponential(3) +
-      ' tx=' + Math.round(tx) + ' ty=' + Math.round(ty) +
-      ' svg=' + Math.round(svg.getBoundingClientRect().width) + 'x' + Math.round(svg.getBoundingClientRect().height) +
-      ' visibleNodes=' + visibleNodes.length +
-      ' map=' + (bounds ? Math.round(bounds.width) + 'x' + Math.round(bounds.height) : 'none') +
-      ' ime=' + effectiveImeInset().toFixed(1)
-  );
-  actionBar.style.visibility = 'hidden';
-  zoomToast.style.visibility = 'hidden';
-};
-window.KardLeafMindMapRestoreExport = function() {
-  actionBar.style.visibility = '';
-  zoomToast.style.visibility = '';
-  traceDrag('export-restore scale=' + scale.toExponential(3) + ' tx=' + Math.round(tx) + ' ty=' + Math.round(ty));
-};
+async function exportMap() {
+  const button = document.getElementById('exportImage');
+  if (button.disabled || !root) return;
+  button.disabled = true;
+  try {
+    cancelLayoutAnimation();
+    const editing = findNodeByKey(editingKey);
+    const draft = nodesLayer.querySelector('.nodeEditor')?.value.trim();
+    finishRenameForViewChange();
+    // Capture the current draft before Android sends the updated tree.
+    const oldTitle = editing?.text;
+    const oldSelection = selectedKey;
+    selectedKey = null;
+    if (editing && draft) {
+      editing.text = draft;
+      prepareNodeMetrics(editing);
+    }
+    layoutMindMap();
+    render();
+    const bounds = mapBounds();
+    const copy = viewport.cloneNode(true);
+    selectedKey = oldSelection;
+    if (editing && draft) {
+      editing.text = oldTitle;
+      prepareNodeMetrics(editing);
+      layoutMindMap();
+    }
+    render();
+    copy.removeAttribute('transform');
+    copy.querySelector('#dropIndicator').remove();
+    const width = bounds.width + 48, height = bounds.height + 48;
+    const ratio = Math.min(3, 8192 / Math.max(width, height), Math.sqrt(8000000 / (width * height)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(width * ratio);
+    canvas.height = Math.ceil(height * ratio);
+    const picture = createSvgElement('svg');
+    picture.setAttribute('width', canvas.width);
+    picture.setAttribute('height', canvas.height);
+    picture.setAttribute('viewBox', [bounds.minX - 24, bounds.minY - 24, width, height].join(' '));
+    const style = createSvgElement('style');
+    style.textContent = 'text{font-family:system-ui,sans-serif}' +
+      Array.from(document.styleSheets[0].cssRules)
+        .filter(rule => /^\.(link|node)/.test(rule.selectorText))
+        .map(rule => rule.cssText).join('');
+    picture.append(style, copy);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = getComputedStyle(document.body).backgroundColor;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const image = new Image();
+    image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(picture));
+    await image.decode();
+    ctx.drawImage(image, 0, 0);
+    window.KardLeafMindMap.onExportImage(canvas.toDataURL('image/png').split(',')[1] || '');
+  } catch (error) {
+    window.KardLeafMindMap.onExportImage('');
+  } finally {
+    button.disabled = false;
+  }
+}
 const MIND_MAP_THEMES = {
   xmind: {
-    label: 'XMind',
-    backgroundColor: isDark ? '#101418' : '#ffffff',
+    label: '彩色',
     rootColor: isDark ? '#b9c7ff' : '#000228',
     rootTextColor: isDark ? '#101418' : '#ffffff',
     surfaceColor: isDark ? '#1a2028' : '#ffffff',
@@ -1558,7 +1643,7 @@ const MIND_MAP_THEMES = {
     childBorder: false,
     nodeShadow: 'none',
     compactDescendants: true,
-    compactNodeMinWidth: 72,
+    compactNodeMinWidth: 36,
     compactNodeMaxWidth: 164,
     compactNodeMinHeight: 36,
     compactNodeFontSize: 12,
@@ -1568,7 +1653,6 @@ const MIND_MAP_THEMES = {
   },
   plain: {
     label: '默认',
-    backgroundColor: '#ffffff',
     rootColor: '#ffffff',
     rootTextColor: '#424242',
     surfaceColor: '#ffffff',
@@ -1587,9 +1671,9 @@ const MIND_MAP_THEMES = {
 };
 let activeThemeKey = MIND_MAP_THEMES[initialThemeKey] ? initialThemeKey : 'plain';
 let activeTheme = MIND_MAP_THEMES[activeThemeKey];
-const minNodeWidth = 72;
+const minNodeWidth = 44;
 const maxNodeWidth = 280;
-const minRootWidth = 140;
+const minRootWidth = 46;
 const maxRootWidth = 300;
 const minNodeHeight = 46;
 const textLineHeight = 18;
@@ -1601,7 +1685,7 @@ const panVerticalSensitivity = 1.18;
 const panFlingFriction = .90;
 const panFlingMaxVelocity = 2.4;
 const longPressDelayMs = 304;
-const longPressMoveSlopPx = 9;
+const longPressMoveSlopPx = 12;
 const commitHoldTimeoutMs = 1200;
 const editViewportSettleMs = 900;
 const textMeasureCanvas = document.createElement('canvas');
@@ -1674,15 +1758,6 @@ function startPanFling(velocityX, velocityY) {
     }
   }
   panFlingFrame = requestAnimationFrame(step);
-}
-function showZoomToast() {
-  zoomToast.textContent = Math.round(scale * 100) + '%';
-  zoomToast.classList.add('visible');
-  if (zoomToastHideTimer) clearTimeout(zoomToastHideTimer);
-  zoomToastHideTimer = setTimeout(() => {
-    zoomToast.classList.remove('visible');
-    zoomToastHideTimer = 0;
-  }, 900);
 }
 function screenToWorld(clientX, clientY) { return { x: (clientX - tx) / scale, y: (clientY - ty) / scale }; }
 function distance(a, b) { const dx = a.x - b.x; const dy = a.y - b.y; return Math.hypot(dx, dy); }
@@ -1845,7 +1920,7 @@ function collectVisible(node) {
     collectVisible(child);
   });
 }
-function layoutMindMap(applyDisplay = true) {
+function layoutMindMap() {
   if (!root) return;
   const rootChildren = effChildren(root);
   rootChildren.forEach(measureSubtree);
@@ -1887,7 +1962,7 @@ function layoutMindMap(applyDisplay = true) {
     selectedKey = null;
     updateActionBar();
   }
-  if (applyDisplay) applyLayoutPositions();
+  applyLayoutPositions();
 }
 function updateLayoutButton() {
   const isSide = layoutMode === 'side';
@@ -1903,34 +1978,28 @@ function updateCollapseAllButton() {
 }
 function toggleLayoutMode() {
   if (!root) return;
+  finishRenameForViewChange();
   const previousPositions = capturePositions();
   layoutMode = layoutMode === 'side' ? 'full' : 'side';
   updateLayoutButton();
-  animateLayoutFrom(previousPositions, 220, () => resetView('layout-toggle'));
+  animateLayoutFrom(previousPositions, 220, 'layout-toggle');
 }
 function capturePositions() {
   const positions = new Map();
   visibleNodes.forEach(n => {
-    if (Number.isFinite(n.x) && Number.isFinite(n.y)) positions.set(n.key, { x: n.x, y: n.y });
+    if (Number.isFinite(n.y)) positions.set(n.key, n.y);
   });
   return positions;
 }
-function captureLayoutPositions() {
-  const positions = new Map();
-  nodes.forEach(n => positions.set(n.key, { x: n.layoutX, y: n.layoutY }));
-  return positions;
-}
-function animateLayoutFrom(previousPositions, duration, onComplete) {
+function animateLayoutFrom(previousPositions, duration, fitReason) {
   const version = invalidateLayout('animated');
-  layoutMindMap(false);
+  layoutMindMap();
+  // Fit the final bounds before an asynchronous rename refresh can interrupt the animation.
+  if (fitReason) resetView(fitReason);
   const targetLayoutVersion = layoutVersion;
-  const targets = captureLayoutPositions();
-  const starts = new Map();
-  nodes.forEach(n => {
-    const previous = previousPositions.get(n.key);
-    starts.set(n.key, previous || targets.get(n.key));
-    n.x = starts.get(n.key).x;
-    n.y = starts.get(n.key).y;
+  // Direction and width already changed. Keep the new horizontal anchors throughout the animation.
+  visibleNodes.forEach(n => {
+    if (previousPositions.has(n.key)) n.y = previousPositions.get(n.key);
   });
   render();
   const startedAt = performance.now();
@@ -1938,18 +2007,15 @@ function animateLayoutFrom(previousPositions, duration, onComplete) {
     if (version !== animationVersion || targetLayoutVersion !== layoutVersion) return;
     const progress = clamp((now - startedAt) / duration, 0, 1);
     const eased = 1 - Math.pow(1 - progress, 3);
-    nodes.forEach(n => {
-      const start = starts.get(n.key);
-      const target = targets.get(n.key);
-      n.x = start.x + (target.x - start.x) * eased;
-      n.y = start.y + (target.y - start.y) * eased;
+    visibleNodes.forEach(n => {
+      const start = previousPositions.get(n.key);
+      if (start !== undefined) n.y = start + (n.layoutY - start) * eased;
     });
     render();
     if (progress < 1) requestAnimationFrame(step);
     else {
       applyLayoutPositions();
       render();
-      if (onComplete) onComplete();
     }
   }
   requestAnimationFrame(step);
@@ -1964,43 +2030,39 @@ function sameMindMapData(nextRoot, nextNodes) {
       current.text === item.text && current.line === item.line && current.sourceOffset === item.sourceOffset;
   });
 }
-function nodeStructureSignature(node) {
-  return JSON.stringify([
-    node.depth,
-    node.text,
-    node.children.map(child => nodeStructureSignature(child)),
-  ]);
+function nodeStructure(node) {
+  return [node.depth, node.text, node.children.map(nodeStructure)];
+}
+function nodeStateIndex() {
+  // Only use identities that are unambiguous on both sides of a refresh.
+  const index = new Map();
+  nodes.forEach(node => {
+    const path = [];
+    for (let n = node; n; n = n.parent) path.push(n.text);
+    const keys = [JSON.stringify(path), JSON.stringify(nodeStructure(node))];
+    keys.forEach(key => index.set(key, index.has(key) ? null : node));
+  });
+  return index;
 }
 function captureNodeState() {
-  const state = [];
-  nodes.forEach(node => {
-    if (collapsedKeys.has(node.key) || selectedKey === node.key) {
-      state.push({
-        signature: nodeStructureSignature(node),
-        collapsed: collapsedKeys.has(node.key),
-        selected: selectedKey === node.key,
-      });
-    }
+  if (!collapsedKeys.size && !selectedKey) return [];
+  const state = new Map();
+  nodeStateIndex().forEach((node, key) => {
+    if (!node || (!collapsedKeys.has(node.key) && selectedKey !== node.key)) return;
+    if (!state.has(node)) state.set(node, { keys: [], collapsed: collapsedKeys.has(node.key), selected: selectedKey === node.key });
+    state.get(node).keys.push(key);
   });
-  return state;
+  return Array.from(state.values());
 }
 function restoreNodeState(previousState) {
   collapsedKeys.clear();
   selectedKey = null;
-  const previousCounts = new Map();
-  previousState.forEach(item => previousCounts.set(item.signature, (previousCounts.get(item.signature) || 0) + 1));
-  const candidates = new Map();
-  nodes.forEach(node => {
-    const signature = nodeStructureSignature(node);
-    const matches = candidates.get(signature) || [];
-    matches.push(node);
-    candidates.set(signature, matches);
-  });
+  if (!previousState.length) return;
+  const candidates = nodeStateIndex();
   previousState.forEach(item => {
-    const matches = candidates.get(item.signature);
-    if (previousCounts.get(item.signature) !== 1 || !matches || matches.length !== 1) return;
-    const node = matches[0];
-    if (item.collapsed) collapsedKeys.add(node.key);
+    const node = item.keys.map(key => candidates.get(key)).find(Boolean);
+    if (!node) return;
+    if (item.collapsed && node.children.length) collapsedKeys.add(node.key);
     if (item.selected) selectedKey = node.key;
   });
 }
@@ -2035,6 +2097,9 @@ function applyMindMapData(nextRoot, nextNodes) {
       ' newNonRootNodes=' + (Array.isArray(nextNodes) ? nextNodes.length : -1) +
       ' commitHeld=' + !!committedDrag,
   );
+  if (committedDrag) collapsedKeys.delete(committedDrag.targetParentKey);
+  // An accepted add already includes the pending rename. A rejected add never replaces the tree.
+  editingKey = null;
   cancelActivePointerInteraction('tree-refresh');
   const previousPositions = hasMindMapData ? capturePositions() : new Map();
   const previousNodeState = captureNodeState();
@@ -2051,7 +2116,7 @@ function applyMindMapData(nextRoot, nextNodes) {
     return item ? item.index : -1;
   }).join(',');
   traceDrag(
-    'tree-state stateMigration=unique-structure' +
+    'tree-state stateMigration=unique-path-or-structure' +
       ' selectedBefore=' + (selectedBefore ? selectedBefore.index : 'none') +
       ' selectedAfter=' + (selectedAfter ? selectedAfter.index : 'none') +
       ' selectedBeforeTextLen=' + (selectedBefore ? selectedBefore.text.length : 'none') +
@@ -2166,11 +2231,9 @@ function siblingDropIntent(movingNode, anchor, insertBefore) {
     childIndex,
     source: insertBefore ? 'sibling-before' : 'sibling-after',
     direction,
-    x: direction === anchor.direction
-      ? anchor.x
-      : direction === 'left'
-        ? anchor.parent.x - horizontalGap - nodeVisualWidth(movingNode)
-        : anchor.parent.x + nodeVisualWidth(anchor.parent) + horizontalGap,
+    x: direction === 'left'
+      ? anchor.parent.x - horizontalGap - nodeVisualWidth(movingNode)
+      : anchor.parent.x + nodeVisualWidth(anchor.parent) + horizontalGap,
     y: previewY,
   };
 }
@@ -2228,7 +2291,9 @@ function pointInSiblingZoneX(node, point, movingNode) {
 function childDropIntent(movingNode, parent, source) {
   const children = directChildrenWithout(parent, movingNode);
   const direction = finalChildDirection(parent, children.length, movingNode.direction);
-  const sameDirectionChildren = children.filter(child => child.direction === direction);
+  const sameDirectionChildren = collapsedKeys.has(parent.key)
+    ? []
+    : children.filter(child => child.direction === direction);
   const lastChild = sameDirectionChildren[sameDirectionChildren.length - 1] || null;
   return {
     parent,
@@ -2471,7 +2536,7 @@ function renderDropIndicator() {
 }
 function renderNode(n) {
   const isLeftNode = !n.root && n.direction === 'left';
-  const isSelected = selectedKey === n.key;
+  const isSelected = selectedKey === n.key && editingKey !== n.key;
   const w = nodeVisualWidth(n);
   const h = nodeVisualHeight(n);
   const compact = isCompactNode(n);
@@ -2539,9 +2604,29 @@ function renderNode(n) {
       input.style.fontSize = String(activeTheme.compactNodeFontSize || 14) + 'px';
       input.style.padding = '0 ' + ((activeTheme.compactNodeHorizontalPadding || 30) / 2) + 'px';
     }
+    input.addEventListener('input', () => {
+      // Keep the focused input in place so Chinese composition and selection survive layout.
+      const padding = compact ? activeTheme.compactNodeHorizontalPadding : 30;
+      const min = n.root ? minRootWidth : (compact ? activeTheme.compactNodeMinWidth : minNodeWidth);
+      const max = n.root ? maxRootWidth : (compact ? activeTheme.compactNodeMaxWidth : maxNodeWidth);
+      const width = clamp(Math.ceil(measureTextWidth(input.value, n.root, compact) + padding), min, max);
+      input.style.color = n.root ? activeTheme.rootTextColor :
+        (n.depth === 1 ? (n.branchTextColor || activeTheme.branchTextColor) : activeTheme.textColor);
+      if (width === n.width) return;
+      n.width = width;
+      rect.setAttribute('width', width);
+      editorBox.setAttribute('width', width);
+      layoutMindMap();
+      visibleNodes.forEach((node, i) => {
+        nodesLayer.children[i].setAttribute('transform', 'translate(' + node.x + ' ' + node.y + ')');
+        if (i) linksLayer.children[i - 1].setAttribute('d', pathBetween(node.parent, node));
+      });
+      restoreEditingViewport();
+    });
     input.addEventListener('pointerdown', event => event.stopPropagation());
     input.addEventListener('click', event => event.stopPropagation());
     input.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Enter') {
         event.preventDefault();
         input.blur();
@@ -2557,11 +2642,12 @@ function renderNode(n) {
     const text = createSvgElement('text');
     const fontSize = n.root ? 15 : (compact ? (activeTheme.compactNodeFontSize || 14) : 14);
     const lineHeight = compact ? (activeTheme.compactNodeLineHeight || textLineHeight) : textLineHeight;
-    const textX = n.root ? w / 2 : (compact ? (activeTheme.compactNodeHorizontalPadding || 30) / 2 : 15);
+    const centered = n.root || n.lines.length === 1;
+    const textX = centered ? w / 2 : (compact ? (activeTheme.compactNodeHorizontalPadding || 30) / 2 : 15);
     const textStartY = h / 2 - ((n.lines.length - 1) * lineHeight) / 2 + (compact ? 4 : 5);
     text.setAttribute('x', String(textX));
     text.setAttribute('y', String(textStartY));
-    if (n.root) text.setAttribute('text-anchor', 'middle');
+    if (centered) text.setAttribute('text-anchor', 'middle');
     text.style.fontSize = String(fontSize) + 'px';
     text.style.fill = n.root ? activeTheme.rootTextColor : (n.depth === 1 ? (n.branchTextColor || activeTheme.branchTextColor) : activeTheme.textColor);
     n.lines.forEach((line, lineIndex) => {
@@ -2576,7 +2662,7 @@ function renderNode(n) {
   const edgeX = isLeftNode ? 0 : w;
   const controlSide = isLeftNode ? -1 : 1;
   const cy = h / 2;
-  if (n.children.length && (isSelected || collapsedKeys.has(n.key))) {
+  if (editingKey !== n.key && n.children.length && (isSelected || collapsedKeys.has(n.key))) {
     const label = collapsedKeys.has(n.key) ? String(descendantCount(n)) : '-';
     appendNodeControl(g, n, edgeX + controlSide * 14, cy, label, 'toggle', edgeX);
   }
@@ -2613,6 +2699,10 @@ function scheduleRender() {
 }
 function findNodeByIndex(index) { return nodes.find(n => n.index === index); }
 function findNodeByKey(key) { return key ? nodes.find(n => n.key === key) : null; }
+function finishRenameForViewChange() {
+  if (editingKey) finishInlineRename(true);
+  editViewport = null;
+}
 function finishInlineRename(commit, notifyFinished) {
   const api = window.KardLeafMindMap;
   if (!editingKey) {
@@ -2636,6 +2726,10 @@ function finishInlineRename(commit, notifyFinished) {
       ' api=' + !!api,
   );
   editingKey = null;
+  if (node) {
+    prepareNodeMetrics(node);
+    layoutMindMap();
+  }
   if (editViewport) {
     // ponytail: 900ms covers Android IME resize; use visualViewport settling if an OEM keyboard exceeds it.
     editViewport.lockUntil = Date.now() + editViewportSettleMs;
@@ -2658,7 +2752,9 @@ function beginInlineRename(node) {
       ' selectedBefore=' + (selectedKey ? (findNodeByKey(selectedKey) ? findNodeByKey(selectedKey).index : 'stale') : 'none') +
       ' scale=' + scale.toExponential(3),
   );
+  cancelLayoutAnimation();
   invalidateLayout('rename-begin');
+  expandAncestors(node);
   layoutMindMap();
   selectedKey = node.key;
   editingKey = node.key;
@@ -2729,22 +2825,36 @@ function selectNode(node) {
   updateActionBar();
   render();
 }
-window.KardLeafMindMapSelectNode = index => {
-  const node = findNodeByIndex(Number(index));
-  if (!node) return;
+function expandAncestors(node) {
   let parent = node.parent;
   let changed = false;
   while (parent) {
     if (collapsedKeys.delete(parent.key)) changed = true;
     parent = parent.parent;
   }
-  if (changed) {
-    updateCollapseAllButton();
+  if (changed) updateCollapseAllButton();
+  return changed;
+}
+window.KardLeafMindMapSelectNode = index => {
+  finishRenameForViewChange();
+  const node = findNodeByIndex(Number(index));
+  if (!node) return;
+  if (expandAncestors(node)) {
     invalidateLayout('outline-select');
     layoutMindMap();
   }
+  stopPanFling();
+  cancelLayoutAnimation();
+  applyLayoutPositions();
   selectNode(node);
   resetView('outline-select');
+  if (scale < .75) {
+    const center = nodeCenter(node);
+    scale = Math.min(1, (svg.clientWidth - 32) / node.width);
+    tx = svg.clientWidth / 2 - center.x * scale;
+    ty = svg.clientHeight / 2 - center.y * scale;
+    setTransform();
+  }
 };
 function toggleCollapse(node) {
   if (!node || !node.children.length) return;
@@ -2781,16 +2891,10 @@ function runNodeAction(action) {
   const pendingRenameNode = editingKey ? findNodeByKey(editingKey) : null;
   const pendingRenameIndex = pendingRenameNode && input ? pendingRenameNode.index : -1;
   const pendingRenameTitle = pendingRenameNode && input ? input.value.trim() : '';
-  // Preserve the old one-refresh path: clear the state without rendering the DOM here.
-  if (editingKey) editingKey = null;
   suppressTapUntil = Date.now() + 320;
   // IMPORTANT: legacy UI contract: addSibling -> onNodeAddChild, addChild -> onNodeAddSibling.
   // Do not swap them based on their names; verify the visible button behavior end to end first.
   if (action === 'addSibling') {
-    if (collapsedKeys.has(node.key)) {
-      collapsedKeys.delete(node.key);
-      updateCollapseAllButton();
-    }
     if (api.onNodeAddChild) api.onNodeAddChild(node.index, '输入文本', pendingRenameIndex, pendingRenameTitle);
     traceDrag('node-action callback=onNodeAddChild node=' + node.index + ' requestedAction=' + action);
     window.setTimeout(updateActionBar, 1200);
@@ -2802,6 +2906,7 @@ function runNodeAction(action) {
     traceDrag('node-action callback=onNodeAddSibling node=' + node.index + ' requestedAction=' + action);
     window.setTimeout(updateActionBar, 1200);
   } else if (action === 'delete') {
+    editingKey = null;
     if (api.onNodeDelete) api.onNodeDelete(node.index);
     traceDrag('node-action callback=onNodeDelete node=' + node.index + ' requestedAction=' + action);
   }
@@ -2859,6 +2964,7 @@ function holdCommittedDragAtIntent(item, intent) {
     start.node.y += deltaY;
   });
   item.commitHoldStartedAt = performance.now();
+  item.targetParentKey = intent.parent.key;
   committedDrag = item;
   item.commitHoldTimer = setTimeout(() => {
     if (committedDrag !== item) return;
@@ -2887,7 +2993,6 @@ function activateNodeDrag(item) {
     .map(node => ({ node, x: node.x, y: node.y }));
   item.layoutVersion = layoutVersion;
   const api = window.KardLeafMindMap;
-  if (api && api.onLongPress) api.onLongPress();
   const parent = item.node.parent;
   const bounds = visibleSubtreeBounds(item.node);
   const oldChildIndex = parent ? parent.children.indexOf(item.node) : -1;
@@ -2907,6 +3012,7 @@ function activateNodeDrag(item) {
   );
   dropIntent = currentDropIntent(item.node);
   render();
+  if (api && api.onLongPress) api.onLongPress();
   return true;
 }
 function beginPinchIfNeeded() {
@@ -2926,7 +3032,6 @@ function beginPinchIfNeeded() {
   drag = null;
   dropIntent = null;
   suppressTapUntil = Date.now() + 260;
-  showZoomToast();
   render();
 }
 function updatePinch() {
@@ -2949,7 +3054,6 @@ function updatePinch() {
   ty = center.y - pinch.worldCenter.y * scale;
   setTransform();
   traceViewportChange('pinch', beforeScale, beforeTx, beforeTy);
-  showZoomToast();
 }
 svg.addEventListener('pointerdown', (e) => {
   if (closestByClass(e.target, 'nodeEditor')) return;
@@ -3050,7 +3154,7 @@ svg.addEventListener('pointermove', (e) => {
   if (drag.mode === 'press' && activePointers.size === 1 && Date.now() - drag.startedAt >= longPressDelayMs) {
     activateNodeDrag(drag);
   }
-  if (Math.hypot(dx, dy) > longPressMoveSlopPx) {
+  if (drag.mode === 'node' || Math.hypot(dx, dy) > longPressMoveSlopPx) {
     if (!drag.moved) {
       traceDrag(
         'threshold pointer=' + e.pointerId + ' node=' + (drag.node ? drag.node.index : 'none') +
@@ -3070,12 +3174,6 @@ svg.addEventListener('pointermove', (e) => {
     return;
   }
   if (drag.mode === 'node' && drag.node && !drag.node.root) {
-    if (!drag.moved) {
-      drag.lastX = e.clientX;
-      drag.lastY = e.clientY;
-      scheduleRender();
-      return;
-    }
     const world = screenToWorld(e.clientX, e.clientY);
     const worldDx = world.x - drag.worldStartX;
     const worldDy = world.y - drag.worldStartY;
@@ -3156,7 +3254,6 @@ function finishPointer(e) {
     drag = null;
     dropIntent = null;
     suppressTapUntil = Date.now() + 260;
-    showZoomToast();
     render();
     return;
   }
@@ -3208,8 +3305,6 @@ function finishPointer(e) {
       const movingIndex = item.node.index;
       const targetParentIndex = intent.parent.index;
       const targetChildIndex = intent.childIndex;
-      collapsedKeys.delete(intent.parent.key);
-      updateCollapseAllButton();
       render();
       traceDrag(
         'move-request gesture=' + dragTraceSequence + ' moving=' + movingIndex +
@@ -3252,6 +3347,7 @@ function finishPointer(e) {
       if (selectedKey === item.node.key) {
         suppressTapUntil = Date.now() + 320;
         beginInlineRename(item.node);
+        return;
       } else {
         selectNode(item.node);
         return;
@@ -3279,13 +3375,11 @@ redoBtn.onclick = () => {
   if (editingKey) finishInlineRename(true);
   if (window.KardLeafMindMap && window.KardLeafMindMap.onRedo) window.KardLeafMindMap.onRedo();
 };
-document.getElementById('exportImage').onclick = () => {
-  const api = window.KardLeafMindMap;
-  if (api && api.onExportImage) api.onExportImage();
-};
+document.getElementById('exportImage').onclick = exportMap;
 document.getElementById('fit').onclick = () => resetView('fit-button');
 collapseAllBtn.onclick = () => {
   if (!root) return;
+  finishRenameForViewChange();
   const previousPositions = capturePositions();
   if (collapsedKeys.size) {
     collapsedKeys.clear();
@@ -3295,7 +3389,7 @@ collapseAllBtn.onclick = () => {
     });
   }
   updateCollapseAllButton();
-  animateLayoutFrom(previousPositions, 200, () => resetView('collapse-toggle'));
+  animateLayoutFrom(previousPositions, 200, 'collapse-toggle');
 };
 layoutToggle.onclick = toggleLayoutMode;
 updateThemeMenu();

@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.widget
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -53,7 +54,7 @@ class DailyNoteWidgetProvider : AppWidgetProvider() {
         val title = DailyNoteSupport.todayTitle()
         val folder = prefsManager.getDailyNoteFolder()
         val notePath = DailyNoteSupport.filePath(folder, title)
-        val shell = if (prefsManager.getRootUri().isNullOrBlank()) {
+        val shell = if (FolderLock.contains(folder) || prefsManager.getRootUri().isNullOrBlank()) {
             null
         } else {
             AppDatabase.getDatabase(context).noteDao().getNoteShellByPath(notePath)

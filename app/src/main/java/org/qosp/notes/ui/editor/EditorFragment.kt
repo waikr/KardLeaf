@@ -1491,6 +1491,7 @@ class EditorFragment : BaseFragment(R.layout.fragment_editor) {
         KardLeafCustomFeatures.ToolbarItem.ATTACHMENT,
         KardLeafCustomFeatures.ToolbarItem.DATETIME,
         KardLeafCustomFeatures.ToolbarItem.SYMBOLS,
+        KardLeafCustomFeatures.ToolbarItem.TEMPLATE,
         KardLeafCustomFeatures.ToolbarItem.HIGHLIGHT -> null
         KardLeafCustomFeatures.ToolbarItem.HEADING -> R.id.action_insert_heading_1
         KardLeafCustomFeatures.ToolbarItem.HEADING2 -> R.id.action_insert_heading_2

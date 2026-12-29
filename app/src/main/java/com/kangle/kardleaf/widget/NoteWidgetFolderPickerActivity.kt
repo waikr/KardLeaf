@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.widget
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import android.appwidget.AppWidgetManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -243,6 +244,7 @@ class NoteWidgetFolderPickerActivity : ComponentActivity() {
                 .getAllLabels()
                 .first()
             (paths + listOfNotNull(extraPath)).asSequence()
+                .filterNot(FolderLock::contains)
                 .map(::normalizeFolderPathForUi)
                 .filter(String::isNotBlank)
                 .filterNot { path ->

@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -49,7 +50,7 @@ fun WikilinkPromptDialog(
                                     .padding(vertical = 8.dp),
                             ) {
                                 Text(candidate.title, color = MaterialTheme.colorScheme.primary)
-                                Text(candidate.path, style = MaterialTheme.typography.bodySmall)
+                                Text(FolderLock.displayPath(candidate.path), style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }

@@ -1,6 +1,9 @@
 package com.kangle.kardleaf.ui.editor.codemirror
 
 import android.view.View
+import com.kangle.kardleaf.ui.editor.typography.EditorTypography
+import com.kangle.kardleaf.ui.editor.typography.EditorFonts
+import com.kangle.kardleaf.ui.editor.typography.rememberTypography
 import android.view.ViewGroup
 import android.view.MotionEvent
 import android.os.SystemClock
@@ -242,6 +245,37 @@ class KardLeafCodeMirrorInitialViewportTest {
         assertEquals(true, evaluate("!!document.querySelector('.cm-searchMatch')"))
     }
 
+    @Test
+    fun importedFontAndSpacingReachTheWebView() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val file = java.io.File("/system/fonts/DroidSansMono.ttf")
+        org.junit.Assume.assumeTrue(file.isFile)
+        val font = file.inputStream().use { EditorFonts.store(context, "web.ttf", it) }
+        try {
+            val config = mutableStateOf(EditorTypography(font.entry.family, 20f, 1.5f, 1f, 6f, 10f))
+            val body = "Typing 汉字 👩‍💻\nSecond paragraph"
+            val harness = showEditor(body, null, livePreview = true, type = config)
+            composeRule.waitUntil(20_000) { harness.readyCount.get() > 0 }
+            val loaded = AtomicReference<String>()
+            composeRule.waitUntil(10_000) {
+                composeRule.runOnUiThread {
+                    findWebView().evaluateJavascript("getComputedStyle(document.querySelector('.cm-line')).fontFamily.includes('KardLeafBody')", loaded::set)
+                }
+                loaded.get() == "true"
+            }
+            assertEquals("10px", evaluate("getComputedStyle(document.querySelector('.cm-line')).paddingBottom"))
+            assertEquals("20px", evaluate("getComputedStyle(document.querySelector('.cm-line')).fontSize"))
+            assertEquals("36px", evaluate("getComputedStyle(document.querySelector('.cm-line')).lineHeight"))
+            composeRule.runOnIdle { config.value = EditorTypography() }
+            composeRule.waitForIdle()
+            assertEquals(false, evaluate("getComputedStyle(document.querySelector('.cm-line')).fontFamily.includes('KardLeafBody')"))
+            assertEquals(body, evaluate("window.KardLeafEditor.getText()"))
+            assertEquals("empty", evaluate("window.KardLeafEditor.undo()"))
+        } finally {
+            if (!font.duplicate) EditorFonts.delete(context, font.entry.family)
+        }
+    }
+
     private fun findWebView(): WebView {
         fun find(view: View): WebView? = when (view) {
             is WebView -> view
@@ -267,6 +301,7 @@ class KardLeafCodeMirrorInitialViewportTest {
         startsInteractive: Boolean = true,
         startsOpening: Boolean = false,
         title: String = "",
+        type: androidx.compose.runtime.State<EditorTypography> = mutableStateOf(EditorTypography()),
     ): Harness {
         val controller = KardLeafEditorController()
         val content = mutableStateOf(body)
@@ -297,7 +332,7 @@ class KardLeafCodeMirrorInitialViewportTest {
                     textColor = Color.Black,
                     hintColor = Color.Gray,
                     titleTextSize = 22.sp,
-                    contentTextSize = 16.sp,
+                    typography = rememberTypography(type.value),
                     isDark = false,
                     showTitle = title.isNotEmpty(),
                     preferredFocusSelection = TextRange(anchor?.offset ?: 0),

@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui.editor.history
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -139,7 +140,7 @@ internal fun NoteInfoDialog(
                                         .clickable { onNoteClick(sourcePath) }
                                         .padding(vertical = 4.dp),
                                 ) {
-                                    Text(sourceNote?.title ?: sourcePath, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                    Text(sourceNote?.title ?: FolderLock.displayPath(sourcePath), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                                     sourceLinks.take(3).forEach { link ->
                                         if (link.contextSnippet.isNotBlank()) {
                                             Text(link.contextSnippet, style = MaterialTheme.typography.labelSmall, maxLines = 2)

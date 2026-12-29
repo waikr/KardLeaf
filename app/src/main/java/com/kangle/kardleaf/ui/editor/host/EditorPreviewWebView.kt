@@ -1,5 +1,9 @@
 package com.kangle.kardleaf.ui.editor.host
 
+import com.kangle.kardleaf.ui.editor.typography.ResolvedTypography
+import com.kangle.kardleaf.ui.editor.typography.EditorFonts
+import com.kangle.kardleaf.ui.editor.typography.EditorTypography
+import com.kangle.kardleaf.ui.editor.typography.rememberTypography
 import com.kangle.kardleaf.ui.editor.api.EditorFastScrollMetrics
 import com.kangle.kardleaf.data.utils.KardLeafLog
 import com.kangle.kardleaf.data.utils.LocalPreviewImageResource
@@ -329,27 +333,22 @@ private fun buildPreviewThemePayload(
         )
         .toString()
 
-private fun previewFontFamilyCss(fontFamily: String): String =
-    when (fontFamily.trim().lowercase()) {
-        "", "system" -> "sans-serif"
-        else -> "\"${fontFamily.trim().replace("\"", "\\\"")}\""
+private fun previewTypographyCss(style: ResolvedTypography): String {
+    val config = style.config
+    val safeFontSize = style.cssSize
+    val safeLetterSpacing = style.cssLetter
+    val safeLineHeight = if (config.lineDp == 0f) config.height.toString() else "calc(${config.height}em + ${config.lineDp}px)"
+    val safeParagraphSpacing = config.paragraphDp
+    val safeFontFamily = when (config.family.lowercase()) {
+        "", "system", "sans" -> "sans-serif"
+        "monospace", "serif", "sans-serif" -> config.family.lowercase()
+        else -> if (style.imported) "KardLeafBody, sans-serif" else JSONObject.quote(config.family) + ", sans-serif"
     }
-
-private fun previewTypographyCss(
-    fontSizeSp: Float,
-    lineHeight: Float,
-    letterSpacingSp: Float,
-    paragraphSpacingDp: Float,
-    fontFamily: String,
-): String {
-    val safeFontSize = fontSizeSp.coerceIn(12f, 30f)
-    val safeLineHeight = lineHeight.coerceIn(1f, 2.5f)
-    val safeLetterSpacing = letterSpacingSp.coerceIn(-1f, 3f)
-    val safeParagraphSpacing = paragraphSpacingDp.coerceIn(0f, 32f)
-    val safeFontFamily = previewFontFamilyCss(fontFamily)
+    val fontFace = if (style.imported) "@font-face{font-family:KardLeafBody;src:url('${style.fontUrl}');font-display:swap}" else ""
     return """
-        body,#content{font-size:${safeFontSize}px;line-height:$safeLineHeight;letter-spacing:${safeLetterSpacing}px;font-family:$safeFontFamily;}
-        p{margin:${(safeParagraphSpacing / 2f)}px 0 ${safeParagraphSpacing}px;}
+        $fontFace
+        body,#content{font-size:${safeFontSize}px;line-height:$safeLineHeight;letter-spacing:${safeLetterSpacing}px;font-family:$safeFontFamily;-webkit-text-size-adjust:100%;overflow-wrap:anywhere;}
+        #content p{margin:0 0 ${safeParagraphSpacing}px;}
         #content.large-plain-preview{font-family:$safeFontFamily;}
     """.trimIndent()
 }
@@ -473,7 +472,7 @@ fun toggleTask(
  *    avoiding an extra long-string copy and an O(n) Pair equality check on every update.
  */
 @Composable
-fun PreviewWebView(
+internal fun PreviewWebView(
     content: String,
     sessionKey: String,
     isDark: Boolean,
@@ -498,11 +497,7 @@ fun PreviewWebView(
     onHorizontalPagerDragEnd: ((totalDeltaX: Float, velocityX: Float) -> Unit)? = null,
     onHorizontalPagerDragCancel: (() -> Unit)? = null,
     doubleTapIntervalMs: Int = 260,
-    contentFontSizeSp: Float = 16f,
-    contentLineHeightMultiplier: Float = 1.55f,
-    contentLetterSpacingSp: Float = 0f,
-    contentParagraphSpacingDp: Float = 8f,
-    contentFontFamily: String = "system",
+    typography: ResolvedTypography = rememberTypography(EditorTypography()),
     previewTheme: String = "follow_app",
 ) {
     val contentRef = remember { AtomicReference(content) }
@@ -536,15 +531,9 @@ fun PreviewWebView(
     val currentHeadingScrollText = rememberUpdatedState(headingScrollText)
     val currentHeadingScrollLevel = rememberUpdatedState(headingScrollLevel)
     val currentHeadingScrollToken = rememberUpdatedState(headingScrollToken)
-    val currentTypographyCss = rememberUpdatedState(
-        previewTypographyCss(
-            contentFontSizeSp,
-            contentLineHeightMultiplier,
-            contentLetterSpacingSp,
-            contentParagraphSpacingDp,
-            contentFontFamily,
-        ),
-    )
+    val selectedFont = remember { AtomicReference<String>() }
+    selectedFont.set(typography.config.family)
+    val currentTypographyCss = rememberUpdatedState(remember(typography) { previewTypographyCss(typography) })
     val colorScheme = MaterialTheme.colorScheme
     val currentThemePayload = rememberUpdatedState(
         buildPreviewThemePayload(
@@ -1058,7 +1047,8 @@ fun PreviewWebView(
                                         "range=${rangeHeader ?: "none"} mainFrame=${request.isForMainFrame} gesture=${request.hasGesture()}",
                                 )
                             }
-                            return previewAttachmentResponse(context, requestUri, rangeHeader)
+                            return EditorFonts.response(context, requestUri.toString(), selectedFont.get())
+                                ?: previewAttachmentResponse(context, requestUri, rangeHeader)
                                 ?: interceptLocalPreviewImage(context, requestUri)
                                 ?: super.shouldInterceptRequest(view, request)
                         }
@@ -1075,7 +1065,8 @@ fun PreviewWebView(
                                     "request legacy ${previewMediaRequestSummary(requestUri)} range=unavailable",
                                 )
                             }
-                            return previewAttachmentResponse(context, requestUri, null)
+                            return EditorFonts.response(context, requestUri.toString(), selectedFont.get())
+                                ?: previewAttachmentResponse(context, requestUri, null)
                                 ?: interceptLocalPreviewImage(context, requestUri)
                                 ?: super.shouldInterceptRequest(view, url)
                         }

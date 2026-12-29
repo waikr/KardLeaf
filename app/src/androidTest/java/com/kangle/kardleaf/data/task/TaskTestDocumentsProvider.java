@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,7 +48,7 @@ public final class TaskTestDocumentsProvider extends ContentProvider {
     private static TaskTestDocumentsProvider instance;
     private final Map<String, Node> nodes = new LinkedHashMap<>();
     private final AtomicLong nextId = new AtomicLong();
-    private final AtomicBoolean failNextChildQuery = new AtomicBoolean();
+    private final AtomicBoolean failNextMetadataScan = new AtomicBoolean();
     private File rootDirectory;
 
     private static final class Node {
@@ -170,8 +171,8 @@ public final class TaskTestDocumentsProvider extends ContentProvider {
             resetTree();
             return Bundle.EMPTY;
         }
-        if ("testFailNextChildQuery".equals(method)) {
-            failNextChildQuery.set(true);
+        if ("testFailNextMetadataScan".equals(method)) {
+            failNextMetadataScan.set(true);
             return Bundle.EMPTY;
         }
         if (extras == null) return Bundle.EMPTY;
@@ -255,8 +256,12 @@ public final class TaskTestDocumentsProvider extends ContentProvider {
 
     public Cursor queryChildDocuments(String parentDocumentId, String[] projection, String sortOrder)
         throws FileNotFoundException {
-        if (failNextChildQuery.getAndSet(false)) {
-            throw new IllegalStateException("Injected child query failure");
+        // Refresh looks up the history directory first. DocumentFile.listFiles
+        // requests IDs only, while the note scan also reads file metadata.
+        if (projection != null &&
+            Arrays.asList(projection).contains(DocumentsContract.Document.COLUMN_LAST_MODIFIED) &&
+            failNextMetadataScan.getAndSet(false)) {
+            throw new IllegalStateException("Injected note metadata scan failure");
         }
         MatrixCursor cursor = cursor(projection, DOCUMENT_COLUMNS);
         List<Node> children = new ArrayList<>();
@@ -328,7 +333,7 @@ public final class TaskTestDocumentsProvider extends ContentProvider {
         if (!rootDirectory.mkdirs()) throw new IllegalStateException("Could not create test document root");
         nodes.clear();
         nextId.set(0L);
-        failNextChildQuery.set(false);
+        failNextMetadataScan.set(false);
         nodes.put(ROOT_ID, new Node(ROOT_ID, null, "root", true, rootDirectory));
     }
 

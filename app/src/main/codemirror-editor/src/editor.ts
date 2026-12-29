@@ -99,9 +99,12 @@ let currentFontSize = 16;
 let currentLineHeight = 1.55;
 let currentLetterSpacing = 0;
 let currentParagraphSpacing = 8;
-let currentFontFamily = initialLivePreviewEnabled
-  ? 'system'
-  : 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+let currentFontFamily = 'system';
+let currentLineSpacing = 0;
+let fontUrl = '';
+let activeFace: FontFace | null = null;
+let debugType = false;
+let measureCount = 0;
 let darkMode = false;
 let appThemeColors: Record<string, string> = {};
 let fallbackText = '';
@@ -565,27 +568,65 @@ function decodeURIComponentSafe(value: string) {
 }
 
 function normalizeFontFamily(fontFamily: string) {
-  const value = String(fontFamily || '').trim();
-  // Match PreviewWebView's single family name (including escaping), not a CSS font list.
-  if (livePreviewEnabled) {
-    return !value || value.toLowerCase() === 'system' ? 'sans-serif' : `"${value.replace(/"/g, '\\"')}"`;
+  if (activeFace) return 'KardLeafBody, sans-serif';
+  const value = fontFamily.trim();
+  switch (value.toLowerCase()) {
+    case '': case 'system': case 'sans': return 'sans-serif';
+    case 'monospace': case 'serif': case 'sans-serif': return value.toLowerCase();
+    default: return JSON.stringify(value) + ', sans-serif';
   }
-  if (!value || value === 'system') {
-    return 'sans-serif';
-  }
-  return value;
+}
+
+function selectFont(url: string) {
+  if (url === fontUrl) return;
+  if (activeFace) document.fonts.delete(activeFace);
+  activeFace = null;
+  fontUrl = url;
+  if (!/^https:\/\/kardleaf-font\.invalid\/[a-f0-9]{64}\.(ttf|otf)$/.test(url)) return;
+  const face = new FontFace('KardLeafBody', `url("${url}")`);
+  face.load().then(() => {
+    if (fontUrl !== url || activeFace) return;
+    document.fonts.add(face);
+    activeFace = face;
+    updateRuntimeSettings();
+  }).catch(() => {
+    if (fontUrl === url && debugType) console.debug('KLTypography font rejected; system fallback');
+  });
+}
+
+function measureTypography() {
+  const view = editor?.view;
+  if (!view) return;
+  if (!debugType) return view.requestMeasure();
+  view.requestMeasure({
+    key: measureTypography,
+    read(view) {
+      const { scrollDOM, contentDOM } = view;
+      const css = getComputedStyle(contentDOM);
+      const lines = Array.from(contentDOM.querySelectorAll<HTMLElement>('.cm-line')).slice(0, 32).map(line => {
+        const box = line.getBoundingClientRect();
+        const from = view.posAtDOM(line);
+        return [from, view.state.doc.lineAt(from).to, box.left, box.right, line.scrollWidth > line.clientWidth];
+      });
+      console.debug('KLTypography ' + JSON.stringify({ engine: 'CM6', count: ++measureCount, time: performance.now(),
+        width: scrollDOM.clientWidth, content: contentDOM.clientWidth, padding: css.padding,
+        scroll: [scrollDOM.scrollLeft, scrollDOM.scrollTop], size: css.fontSize, height: css.lineHeight,
+        letter: css.letterSpacing, imported: !!activeFace, lines }));
+    },
+  });
 }
 
 function applyTypographyStyle(style: unknown) {
   if (!style || typeof style !== 'object') return;
   const data = style as Record<string, unknown>;
-  const lineHeight = Number(data.lineHeight);
-  const letterSpacing = Number(data.letterSpacing);
-  const paragraphSpacing = Number(data.paragraphSpacing);
-  if (Number.isFinite(lineHeight)) currentLineHeight = Math.max(1, Math.min(2.5, lineHeight));
-  if (Number.isFinite(letterSpacing)) currentLetterSpacing = Math.max(-1, Math.min(3, letterSpacing));
-  if (Number.isFinite(paragraphSpacing)) currentParagraphSpacing = Math.max(0, Math.min(32, paragraphSpacing));
-  if (typeof data.fontFamily === 'string' && data.fontFamily.trim()) currentFontFamily = data.fontFamily.trim();
+  // The host validates in sp/dp. The resolved CSS pixels may exceed the sp limits.
+  if (Number.isFinite(data.lineHeight)) currentLineHeight = Number(data.lineHeight);
+  if (Number.isFinite(data.letterSpacing)) currentLetterSpacing = Number(data.letterSpacing);
+  if (Number.isFinite(data.lineSpacing)) currentLineSpacing = Number(data.lineSpacing);
+  if (Number.isFinite(data.paragraphSpacing)) currentParagraphSpacing = Number(data.paragraphSpacing);
+  if (typeof data.fontFamily === 'string') currentFontFamily = data.fontFamily;
+  debugType = data.diagnostics === true;
+  if (typeof data.fontUrl === 'string' || typeof data.fontFamily === 'string') selectFont(String(data.fontUrl || ''));
 }
 
 function buildSettings(): EditorSettings {
@@ -613,6 +654,7 @@ function buildSettings(): EditorSettings {
       fontFamily: normalizeFontFamily(currentFontFamily),
       fontSize: currentFontSize,
       lineHeight: currentLineHeight,
+      lineSpacing: currentLineSpacing,
       letterSpacing: currentLetterSpacing,
       paragraphSpacing: currentParagraphSpacing,
       colors: editorThemeColors(),
@@ -1655,6 +1697,7 @@ function createEditorInstance(initialText = '', initialSelection?: { anchor: num
     onEvent: handleEditorEvent,
   });
   lastRuntimeSettings = JSON.stringify(settings);
+  measureTypography();
   editor.view.scrollDOM.addEventListener('scroll', handleScroll, { passive: true });
   installTitleHeader();
   notifyHistoryState(true);
@@ -1669,12 +1712,19 @@ function createEditorInstance(initialText = '', initialSelection?: { anchor: num
 }
 
 function updateRuntimeSettings() {
+  if (fallbackTextArea) {
+    Object.assign(fallbackTextArea.style, {
+      fontFamily: normalizeFontFamily(currentFontFamily), fontSize: `${currentFontSize}px`,
+      letterSpacing: `${currentLetterSpacing}px`, lineHeight: `calc(${currentLineHeight}em + ${currentLineSpacing}px)`,
+    });
+  }
   if (!editor) return;
   const settings = buildSettings();
   const signature = JSON.stringify(settings);
   if (signature === lastRuntimeSettings) return;
   editor.updateSettings(settings);
   lastRuntimeSettings = signature;
+  measureTypography();
 }
 
 function dispatchFullDocument(
@@ -1939,6 +1989,11 @@ function setImageDataUris(payload: unknown) {
 function installFallbackApi() {
   window.KardLeafEditor = {
     version: VERSION,
+    setTypography(fontSize: number, style: unknown) {
+      currentFontSize = fontSize;
+      applyTypographyStyle(style);
+      updateRuntimeSettings();
+    },
     prepareImeReveal() {
       return 'missing';
     },
@@ -1947,10 +2002,11 @@ function installFallbackApi() {
     },
     setDocument(content: unknown, selectionStart: unknown, selectionEnd: unknown, fontSize: unknown, nextDarkMode: unknown, typographyStyle?: unknown) {
       fallbackText = String(content ?? '');
-      if (Number.isFinite(Number(fontSize))) currentFontSize = Number(fontSize);
+      if (Number.isFinite(Number(fontSize)) && Number(fontSize) > 0) currentFontSize = Number(fontSize);
       applyTypographyStyle(typographyStyle);
       if (typeof nextDarkMode === 'boolean') setDocumentTheme(nextDarkMode);
       if (fallbackTextArea) fallbackTextArea.value = fallbackText;
+      updateRuntimeSettings();
       return 'fallback';
     },
     setContent(content: unknown) {
@@ -2076,10 +2132,10 @@ function installEditorApi() {
       return 'pending';
     },
     setTypography(fontSize: unknown, style: unknown) {
-      if (Number.isFinite(Number(fontSize))) currentFontSize = Math.max(12, Math.min(30, Number(fontSize)));
+      if (Number.isFinite(Number(fontSize)) && Number(fontSize) > 0) currentFontSize = Number(fontSize);
       applyTypographyStyle(style);
       updateRuntimeSettings();
-      if (livePreviewEnabled) scheduleTitleStyleTrace('typography');
+
       return 'ok';
     },
     traceInitialSurface,
@@ -2091,7 +2147,7 @@ function installEditorApi() {
     },
     setDocument(content: unknown, selectionStart: unknown, selectionEnd: unknown, fontSize: unknown, nextDarkMode: unknown, typographyStyle?: unknown, contentToken?: string) {
       if (Number.isFinite(Number(fontSize))) {
-        currentFontSize = Math.max(12, Math.min(30, Number(fontSize)));
+        currentFontSize = Number(fontSize);
       }
       applyTypographyStyle(typographyStyle);
       if (typeof nextDarkMode === 'boolean') setDocumentTheme(nextDarkMode);
@@ -2367,6 +2423,7 @@ function createFallbackTextArea(reason: string) {
 function main() {
   installGlobalErrorHandlers();
   installFallbackApi();
+  updateRuntimeSettings();
   window.addEventListener('kardleaf-user-caret', revealActiveEditorCaret);
   injectStyle('kardleaf-katex-css', katexCss);
   setDocumentTheme(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false);
@@ -2387,7 +2444,7 @@ function main() {
       initialSelection = clampSelection(config.selectionStart, config.selectionEnd, initialText.replace(/\r\n/g, '\n').length);
       setDocumentTheme(!!config.darkMode);
       applyThemeColors(config.themeColors);
-      currentFontSize = Math.max(12, Math.min(30, Number(config.fontSize) || 16));
+      currentFontSize = Number(config.fontSize) || 16;
       applyTypographyStyle(config.typography);
       setTitleState(config.title, config.titleHint, config.titleVisible, config.titleFontSize);
     } else if (bridge()) {

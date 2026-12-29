@@ -1,5 +1,11 @@
 package com.kangle.kardleaf.ui
 
+import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.VpnKey
+import com.kangle.kardleaf.data.repository.isJenc
+import com.kangle.kardleaf.data.repository.noteSuffix
+import androidx.compose.runtime.collectAsState
+import com.kangle.kardleaf.data.repository.FolderLock
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
@@ -47,6 +53,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -103,6 +110,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -224,7 +233,6 @@ fun AppDrawerContent(
     onSaveFolderDisplayOrder: (String, List<String>) -> Unit = { _, _ -> },
     onBackActionChanged: ((() -> Boolean)?) -> Unit = {},
     onShowOnboarding: () -> Unit = {},
-    onOpenPrivacy: () -> Unit = {},
     onPickDrawerAvatar: () -> Unit = {},
     onSaveDrawerName: (String) -> Unit = {},
     onThemeModeChange: (PrefsManager.AppThemeMode) -> Unit = {},
@@ -522,7 +530,6 @@ fun AppDrawerContent(
                                     onOpenFolderTree = onOpenFolderTree,
                                     onShowOnboarding = onShowOnboarding,
                                     onOpenSettings = onOpenSettings,
-                                    onOpenPrivacy = onOpenPrivacy,
                                 )
                             }
                         }
@@ -540,7 +547,6 @@ fun AppDrawerContent(
                             onOpenFolderTree = onOpenFolderTree,
                             onShowOnboarding = onShowOnboarding,
                             onOpenSettings = onOpenSettings,
-                            onOpenPrivacy = onOpenPrivacy,
                         )
                     }
                 }
@@ -1566,7 +1572,7 @@ private fun FileTreeActionPopup(
                 tonalElevation = 0.dp,
                 shadowElevation = 0.dp,
             ) {
-                Row(modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)) {
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 2.dp)) {
                     content()
                 }
             }
@@ -1627,6 +1633,8 @@ private fun CategoryDrawerContent(
     var vaultActionTarget by remember { mutableStateOf<VaultInfo?>(null) }
     var vaultToRename by remember { mutableStateOf<VaultInfo?>(null) }
     var showFilterMenu by remember { mutableStateOf(false) }
+    val locks = LocalFolderLocks.current
+    val unlocked by locks.unlocked.collectAsState()
     var showHiddenFolders by remember { mutableStateOf(false) }
     var showAllFiles by remember { mutableStateOf(false) }
     val optimisticMutations = remember(currentVault?.uri) { mutableStateListOf<DrawerOptimisticMutation>() }
@@ -1646,19 +1654,20 @@ private fun CategoryDrawerContent(
     }
     val context = LocalContext.current
     val fileTreeScrollState = rememberScrollState()
-    var drawerScanResult by remember(currentVault?.uri) { mutableStateOf(DrawerScanResult()) }
-    // ponytail: cap SAF traversal concurrency at 8; add an indexed file cache only if this remains slow.
-    LaunchedEffect(currentVault?.uri, showHiddenFolders, showAllFiles) {
-        drawerScanResult = if (showHiddenFolders || showAllFiles) {
-            scanDrawerFiles(
-                context = context,
-                rootUri = currentVault?.uri,
-                includeHiddenFolders = showHiddenFolders,
-            )
-        } else {
-            DrawerScanResult()
+    // The optional disk scan skips private trees. Invalidate it when protection or file suffixes change.
+    val drawerScanResult = if (showHiddenFolders || showAllFiles) {
+        val roots = remember(allLabels) { allLabels.filter(FolderLock::isRoot) }
+        val encryptedFiles = if (showAllFiles) remember(allNotesIncludingHidden) {
+            allNotesIncludingHidden.mapNotNull { note ->
+                note.id.takeIf { it.isJenc() && !FolderLock.contains(note.folder) }
+            }.toSet()
+        } else emptySet()
+        key(currentVault?.uri, showHiddenFolders, roots, encryptedFiles) {
+            produceState(DrawerScanResult()) {
+                value = scanDrawerFiles(context, currentVault?.uri, showHiddenFolders)
+            }.value
         }
-    }
+    } else DrawerScanResult()
     val displayedScannedFolders = applyDrawerMutationsToPaths(drawerScanResult.folders.toList(), mutationSnapshot)
     val displayedScannedFiles = drawerScanResult.files.map { file ->
         val path = applyDrawerMutationsToNotePath(file.path, mutationSnapshot)
@@ -1671,9 +1680,9 @@ private fun CategoryDrawerContent(
         displayedScannedFolders,
         inlineFolderEditor?.path,
     ) {
-        (if (showHiddenFolders) displayedAllLabels else displayedVisibleLabels) +
-            displayedScannedFolders +
-            listOfNotNull(inlineFolderEditor?.path)
+        val paths = (if (showHiddenFolders) displayedAllLabels else displayedVisibleLabels) +
+            displayedScannedFolders + listOfNotNull(inlineFolderEditor?.path)
+        paths.distinct()
     }
     val treeNotes = if (showHiddenFolders && displayedAllNotes.isNotEmpty()) {
         displayedAllNotes
@@ -1681,8 +1690,8 @@ private fun CategoryDrawerContent(
         displayedNotes
     }
     val normalizedLabels = remember(treeLabels) { treeLabels.map(::normalizeDrawerPath) }
-    val normalizedNotes = remember(treeNotes) {
-        treeNotes.filter { !it.isTrashed && !it.isArchived }
+    val normalizedNotes = remember(treeNotes, unlocked) {
+        treeNotes.filter { !it.isTrashed && !it.isArchived && FolderLock.canAccess(it.id, unlocked) }
     }
     LaunchedEffect(normalizedLabels, normalizedNotes) {
         KardLeafLog.d(
@@ -1736,20 +1745,6 @@ private fun CategoryDrawerContent(
             if (index >= 0) {
                 if (success) {
                     optimisticMutations[index] = mutation.copy(committed = true)
-                    val oldParent = parentDrawerFolderPath(oldPath)
-                    val affectedParents = (allFolderPaths.filter { it == oldPath || it.startsWith("$oldPath/") } + oldParent)
-                        .distinct()
-                    affectedParents.forEach { parent ->
-                        val order = getFolderDisplayOrder(parent)
-                        val renamedParent = remapDrawerTreePath(parent, oldPath, newPath)
-                        if (parent != renamedParent) onSaveFolderDisplayOrder(parent, emptyList())
-                        if (order.isNotEmpty()) {
-                            onSaveFolderDisplayOrder(
-                                renamedParent,
-                                order.map { remapDrawerTreePath(it, oldPath, newPath) },
-                            )
-                        }
-                    }
                     onFolderRenameCommitted(oldPath, newPath)
                 } else {
                     optimisticMutations.removeAt(index)
@@ -1766,7 +1761,7 @@ private fun CategoryDrawerContent(
                 context.showToast("请输入有效的文件夹名称")
                 return false
             }
-            val newPath = joinDrawerFolderPath(editor.parentPath, name)
+            val newPath = joinDrawerFolderPath(editor.parentPath, FolderLock.renamedLeaf(editor.path, name))
             if (newPath != editor.path && newPath in normalizedLabels) {
                 context.showToast("已存在同名文件夹")
                 return false
@@ -1821,13 +1816,13 @@ private fun CategoryDrawerContent(
             if (title != note.title) {
                 val baseTitle = NoteFormatUtils.sanitizeMarkdownFileBaseName(title)
                 var optimisticTitle = baseTitle
-                var optimisticPath = joinDrawerFolderPath(note.folder, "$optimisticTitle.md")
+                var optimisticPath = joinDrawerFolderPath(note.folder, optimisticTitle + note.file.name.noteSuffix())
                 val sourcePath = normalizeDrawerPath(note.file.path)
                 val occupiedPaths = normalizedNotes.mapTo(hashSetOf()) { normalizeDrawerPath(it.file.path) }
                 var counter = 1
                 while (optimisticPath != sourcePath && optimisticPath in occupiedPaths) {
                     optimisticTitle = "$baseTitle($counter)"
-                    optimisticPath = joinDrawerFolderPath(note.folder, "$optimisticTitle.md")
+                    optimisticPath = joinDrawerFolderPath(note.folder, optimisticTitle + note.file.name.noteSuffix())
                     counter++
                 }
                 val mutation = DrawerOptimisticMutation.RenameNote(
@@ -1893,7 +1888,7 @@ private fun CategoryDrawerContent(
 
     fun startRenameFolder(path: String) {
         if (!selectFolder(null)) return
-        val name = path.substringAfterLast('/')
+        val name = FolderLock.displayName(path)
         inlineFolderEditor = DrawerInlineFolderEditor(path, parentDrawerFolderPath(path), isNew = false)
         inlineFolderText = TextFieldValue(name, TextRange(0, name.length))
         onSelectFolder(path)
@@ -2030,6 +2025,11 @@ private fun CategoryDrawerContent(
                 .height(48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (unlocked) {
+                FileTreeToolbarIconButton(onClick = locks::lock) {
+                    Icon(Icons.Outlined.Lock, contentDescription = "全部上锁", tint = FILE_TREE_TOOLBAR_ICON_COLOR)
+                }
+            }
             FileTreeToolbarIconButton(
                 onClick = {
                     selectFolder(null)
@@ -2153,7 +2153,7 @@ private fun CategoryDrawerContent(
         ) {
             FileDrawerSection(
                 visibleLabels = treeLabels,
-                allNotes = treeNotes,
+                allNotes = normalizedNotes,
                 extraFiles = displayedScannedFiles,
                 showAllFiles = showAllFiles,
                 currentScreen = currentScreen,
@@ -2196,7 +2196,9 @@ private fun CategoryDrawerContent(
     moveTarget?.let { path ->
         DrawerMoveFolderMenu(
             folderPath = path,
-            labels = normalizedLabels,
+            labels = normalizedLabels.filter {
+                FolderLock.canAccess(it, unlocked) && FolderLock.canRelocate(path, joinDrawerFolderPath(it, path.substringAfterLast('/')))
+            },
             onDismiss = { moveTarget = null },
             onMove = { targetParent ->
                 val newPath = joinDrawerFolderPath(targetParent, path.substringAfterLast('/'))
@@ -2277,10 +2279,10 @@ private fun CategoryDrawerContent(
             title = "移动文件",
             folderPath = note.file.path,
             initialParentPath = normalizeDrawerPath(note.folder),
-            labels = normalizedLabels,
+            labels = normalizedLabels.filter { FolderLock.canAccess(it, unlocked) },
             onDismiss = { noteMoveTarget = null },
             onMove = { targetFolder ->
-                val newPath = joinDrawerFolderPath(targetFolder, note.file.name)
+                val newPath = joinDrawerFolderPath(targetFolder, FolderLock.targetName(targetFolder, note.file.name))
                 when {
                     newPath == normalizeDrawerPath(note.file.path) -> {
                         context.showToast("源目录与目标目录相同")
@@ -2612,7 +2614,6 @@ private fun AppDrawerFunctionalItem(
     onOpenFolderTree: () -> Unit,
     onShowOnboarding: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenPrivacy: () -> Unit,
 ) {
     if (itemId == PrefsManager.DrawerItemId.FILES) {
         ThemedDrawerItem(
@@ -2634,7 +2635,6 @@ private fun AppDrawerFunctionalItem(
             onCreateDrawing = onCreateDrawing,
             onShowOnboarding = onShowOnboarding,
             onOpenSettings = onOpenSettings,
-            onOpenPrivacy = onOpenPrivacy,
         )
     }
 }
@@ -2746,7 +2746,7 @@ private fun applyDrawerMutationsToNotes(
 }
 
 private fun isHiddenDrawerPath(path: String): Boolean =
-    normalizeDrawerPath(path).split('/').any { it.startsWith('.') }
+    normalizeDrawerPath(path).split('/').any { it.startsWith('.') && !FolderLock.isMarker(it) }
 
 private const val INLINE_NEW_FOLDER_PATH = "__kardleaf_inline_new_folder__"
 private const val FILE_TREE_TRACE_TAG = "KardLeafFileTree"
@@ -2793,6 +2793,7 @@ private suspend fun scanDrawerFiles(
             if (name.isBlank()) return@mapNotNull null
             val path = joinDrawerFolderPath(parentPath, name)
             if (child.isDirectory) {
+                if (FolderLock.isMarker(name) || FolderLock.encrypted(path)) return@mapNotNull null
                 if (!includeHiddenFolders && name.startsWith('.')) return@mapNotNull null
                 childFolders += path
                 async(scanDispatcher) { visit(child, path) }
@@ -2969,10 +2970,11 @@ private fun buildFolderTree(
 ): List<FolderNode> {
     val childrenByParent = mutableMapOf<String, LinkedHashSet<String>>()
     normalizedDrawerPaths(paths, notes, files).forEach { path ->
-        var parent = ""
-        path.split('/').filter { it.isNotBlank() }.forEach { name ->
-            childrenByParent.getOrPut(parent) { linkedSetOf() }.add(name)
-            parent = joinDrawerFolderPath(parent, name)
+        var current = path
+        while (current.isNotBlank()) {
+            val parent = FolderLock.parent(current)
+            if (!childrenByParent.getOrPut(parent) { linkedSetOf() }.add(current)) break
+            current = parent
         }
     }
     val notesByFolder = notes.groupBy { normalizeDrawerPath(it.folder) }
@@ -2985,15 +2987,12 @@ private fun buildFolderTree(
             .orEmpty()
             .asSequence()
         .sortedWith(
-            compareBy<String> { name ->
-                val path = joinDrawerFolderPath(parent, name)
-                orderIndex[path] ?: Int.MAX_VALUE
-            }.thenBy { it.lowercase(locale) },
+            compareBy<String> { path -> orderIndex[path] ?: Int.MAX_VALUE }
+                .thenBy { FolderLock.displayName(it).lowercase(locale) },
         )
-        .map { name ->
-            val path = joinDrawerFolderPath(parent, name)
+        .map { path ->
             FolderNode(
-                name = name,
+                name = FolderLock.displayName(path),
                 path = path,
                 children = build(path),
                 notes = notesByFolder[path].orEmpty().sortedBy { it.title.lowercase(locale) },
@@ -3157,6 +3156,21 @@ private fun FolderTree(
 }
 
 @Composable
+private fun FileTreePrivacyIcon(drawable: Int, description: String) {
+    Icon(
+        painter = painterResource(drawable),
+        contentDescription = description,
+        modifier = Modifier.padding(start = 8.dp).size(16.dp),
+        tint = MaterialTheme.colorScheme.onSurface,
+    )
+}
+
+private fun fileEncryptionIcon(path: String): (@Composable () -> Unit)? =
+    if (FolderLock.independentlyEncrypted(path)) {
+        { FileTreePrivacyIcon(R.drawable.ic_file_tree_key, "独立加密笔记") }
+    } else null
+
+@Composable
 private fun FolderNoteItem(
     note: Note,
     depth: Int,
@@ -3201,6 +3215,7 @@ private fun FolderNoteItem(
             ThemedDrawerItem(
                 label = note.title.ifBlank { note.file.nameWithoutExtension },
                 icon = null,
+                trailingIcon = fileEncryptionIcon(note.id),
                 selected = false,
                 onClick = {
                     if (!inline) {
@@ -3253,6 +3268,7 @@ private fun FolderNoteItem(
                 }
             }
             DrawerNoteActionMenu(
+                path = note.id,
                 expanded = showMenu && !inline,
                 isFavorite = note.isFavorite,
                 onOpenFolder = { onOpenFolder(note.folder) },
@@ -3350,6 +3366,7 @@ private fun DrawerFileItem(
     ThemedDrawerItem(
         label = file.name,
         icon = null,
+        trailingIcon = fileEncryptionIcon(file.path),
         selected = false,
         onClick = onClick,
         modifier = Modifier.padding(start = (24 + depth * 12).dp),
@@ -3359,6 +3376,7 @@ private fun DrawerFileItem(
 
 @Composable
 private fun DrawerFolderActionMenu(
+    folderPath: String,
     expanded: Boolean,
     onDismiss: () -> Unit,
     onOpenFolder: () -> Unit,
@@ -3368,7 +3386,21 @@ private fun DrawerFolderActionMenu(
     onCreateNote: () -> Unit,
     onCreateFolder: () -> Unit,
 ) {
+    val locks = LocalFolderLocks.current
+    val protectedRoot = FolderLock.isRoot(folderPath)
     FileTreeActionPopup(expanded = expanded, onDismiss = onDismiss) {
+        if (locks.canChange(folderPath)) {
+            FileTreeToolbarIconButton(buttonSize = 44.dp, onClick = {
+                onDismiss()
+                locks.manage(folderPath)
+            }) {
+                Icon(
+                    if (protectedRoot) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                    contentDescription = if (protectedRoot) "解除保护" else "添加隐私分类",
+                    tint = FILE_TREE_TOOLBAR_ICON_COLOR,
+                )
+            }
+        }
         FileTreeToolbarIconButton(buttonSize = 44.dp, onClick = {
             onDismiss()
             onOpenFolder()
@@ -3391,7 +3423,7 @@ private fun DrawerFolderActionMenu(
                 modifier = Modifier.size(27.dp),
             )
         }
-        FileTreeToolbarIconButton(buttonSize = 44.dp, onClick = {
+        if (!protectedRoot) FileTreeToolbarIconButton(buttonSize = 44.dp, onClick = {
             onDismiss()
             onMove()
         }) {
@@ -3424,7 +3456,7 @@ private fun DrawerFolderActionMenu(
                 tint = FILE_TREE_TOOLBAR_ICON_COLOR,
             )
         }
-        FileTreeToolbarIconButton(buttonSize = 44.dp, onClick = {
+        if (!protectedRoot) FileTreeToolbarIconButton(buttonSize = 44.dp, onClick = {
             onDismiss()
             onDelete()
         }) {
@@ -3439,7 +3471,20 @@ private fun DrawerFolderActionMenu(
 }
 
 @Composable
+private fun MarkorMenuButton(path: String, dismiss: () -> Unit) {
+    val request = noteConversion(path) ?: return
+    val markor = LocalMarkorAction.current
+    FileTreeToolbarIconButton(buttonSize = 44.dp, onClick = {
+        dismiss()
+        markor(request)
+    }) {
+        Icon(Icons.Outlined.VpnKey, request.action.label + "笔记", tint = FILE_TREE_TOOLBAR_ICON_COLOR)
+    }
+}
+
+@Composable
 private fun DrawerNoteActionMenu(
+    path: String,
     expanded: Boolean,
     isFavorite: Boolean,
     onOpenFolder: () -> Unit,
@@ -3450,6 +3495,7 @@ private fun DrawerNoteActionMenu(
     onToggleFavorite: () -> Unit,
 ) {
     FileTreeActionPopup(expanded = expanded, onDismiss = onDismiss) {
+        MarkorMenuButton(path, onDismiss)
         FileTreeToolbarIconButton(buttonSize = 44.dp, onClick = {
             onDismiss()
             onOpenFolder()
@@ -3532,9 +3578,12 @@ private fun FolderTreeItem(
     val isActionSelected = selectedFolderPath == node.path
     val isSelected = isFilterSelected || isActionSelected
     val pressedBackgroundColor = fileTreePressedBackgroundColor()
-    val canExpand = true
+    val locks = LocalFolderLocks.current
+    val unlocked by locks.unlocked.collectAsState()
+    val protectedRoot = FolderLock.isRoot(node.path)
+    val locked = !FolderLock.canAccess(node.path, unlocked)
     val isCollapsed = node.path in collapsedFolders
-    val canManage = node.path.split('/').none { it == ".KardLeaf" }
+    val canManage = node.path.split('/').none { it == FolderLock.SYSTEM_FOLDER }
     val interactionSource = remember(node.path) { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val menuRenderCount = remember(node.path) { intArrayOf(0) }
@@ -3562,7 +3611,9 @@ private fun FolderTreeItem(
             "folder tap pathHash=${node.path.hashCode()} selectedHash=${selectedFolderPath?.hashCode()} inline=$inline",
         )
         if (!inline && selectedFolderPath != null) onSelectFolder(null)
-        if (!inline && canExpand) onToggleFolder(node.path)
+        if (!inline) {
+            if (locked) onOpenFolder(node.path) else onToggleFolder(node.path)
+        }
     }
     val folderLongClick: () -> Unit = {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -3572,7 +3623,7 @@ private fun FolderTreeItem(
                 "selectedBeforeHash=${selectedFolderPath?.hashCode()} " +
                 "isActionSelected=$isActionSelected inline=$inline t=${SystemClock.uptimeMillis()}",
         )
-        onSelectFolder(node.path)
+        if (locked) onOpenFolder(node.path) else onSelectFolder(node.path)
         KardLeafLog.d(
             FILE_TREE_TRACE_TAG,
             "folder long stateSet pathHash=${node.path.hashCode()} selected=true",
@@ -3587,7 +3638,8 @@ private fun FolderTreeItem(
     }
     val folderMenu: @Composable () -> Unit = {
         DrawerFolderActionMenu(
-            expanded = isActionSelected && canManage,
+            folderPath = node.path,
+            expanded = isActionSelected && canManage && !locked,
             onDismiss = dismissFolderMenu,
             onOpenFolder = { onOpenFolder(node.path) },
             onRename = { onRenameFolder(node.path) },
@@ -3644,13 +3696,11 @@ private fun FolderTreeItem(
                     modifier = Modifier.size(20.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (canExpand) {
-                        FileTreeSwipeIndicator(
-                            isRevealReady = isRevealReady,
-                            singleContentDescription = if (isCollapsed) "展开文件夹" else "折叠文件夹",
-                            singleRotation = chevronRotation,
-                        )
-                    }
+                    FileTreeSwipeIndicator(
+                        isRevealReady = isRevealReady,
+                        singleContentDescription = if (isCollapsed) "展开文件夹" else "折叠文件夹",
+                        singleRotation = chevronRotation,
+                    )
                 }
                 Spacer(modifier = Modifier.width(4.dp))
                 Spacer(modifier = Modifier.width(8.dp))
@@ -3672,6 +3722,7 @@ private fun FolderTreeItem(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                if (protectedRoot) FileTreePrivacyIcon(R.drawable.ic_file_tree_lock, "受保护分类")
             }
             if (!inline) folderMenu()
             }
@@ -3722,13 +3773,11 @@ private fun FolderTreeItem(
                 modifier = Modifier.size(20.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                if (canExpand) {
-                    FileTreeSwipeIndicator(
-                        isRevealReady = isRevealReady,
-                        singleContentDescription = if (isCollapsed) "展开文件夹" else "折叠文件夹",
-                        singleRotation = chevronRotation,
-                    )
-                }
+                FileTreeSwipeIndicator(
+                    isRevealReady = isRevealReady,
+                    singleContentDescription = if (isCollapsed) "展开文件夹" else "折叠文件夹",
+                    singleRotation = chevronRotation,
+                )
             }
             Spacer(modifier = Modifier.width(4.dp))
             Spacer(modifier = Modifier.width(8.dp))
@@ -3750,6 +3799,7 @@ private fun FolderTreeItem(
                     modifier = Modifier.weight(1f),
                 )
             }
+            if (protectedRoot) FileTreePrivacyIcon(R.drawable.ic_file_tree_lock, "受保护分类")
         }
         if (!inline) folderMenu()
         }

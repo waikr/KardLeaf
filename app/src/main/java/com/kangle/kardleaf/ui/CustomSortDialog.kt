@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,7 +68,7 @@ fun CustomSortDialog(
         text = {
             Column {
                 Text(
-                    text = folderName.ifBlank { "当前目录" },
+                    text = FolderLock.displayPath(folderName).ifBlank { "当前目录" },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

@@ -67,7 +67,6 @@ import androidx.compose.material.icons.outlined.Redo
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Sell
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.outlined.StickyNote2
@@ -628,7 +627,6 @@ private fun DrawerScene() {
                 DrawerGroup {
                     DemoDrawerRow(Icons.Outlined.Inventory2, "归档")
                     DemoDrawerRow(Icons.Outlined.DeleteOutline, "废弃")
-                    DemoDrawerRow(Icons.Outlined.Shield, "隐私")
                     DemoDrawerRow(Icons.Outlined.Settings, "设置")
                 }
             }
@@ -1016,9 +1014,9 @@ private fun SettingsScene() {
                     SettingsRow(Icons.Outlined.Checklist, "编辑底部工具栏常驻", "已开启")
                 }
                 SettingsSection("数据与安全") {
-                    SettingsRow(Icons.Outlined.Backup, "数据备份", "导入或导出用户数据 JSON")
+                    SettingsRow(Icons.Outlined.Backup, "本地备份", "导入或导出整个笔记库文件夹")
                     SettingsRow(Icons.Outlined.History, "历史版本数量", "保留最新 20 个版本")
-                    SettingsRow(Icons.Outlined.Lock, "安全", "应用锁、隐私和指纹")
+                    SettingsRow(Icons.Outlined.Lock, "安全", "应用锁和指纹")
                 }
             }
         }

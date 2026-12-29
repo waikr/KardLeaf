@@ -1,5 +1,7 @@
 :root {
   color-scheme: light dark;
+  -webkit-text-size-adjust: 100%;
+  --kl-body-inset: 16px;
   --kl-title-header-height: 0px;
   --kl-title-font-size: 22px;
   --kl-shell-bg: #f4faff;
@@ -115,9 +117,8 @@ body {
   font-family: inherit;
 }
 
-/* CM's base theme sets monospace/1.4 on the scroller, overriding inheritance
-   from the configured editor theme. Scope the override to live preview. */
-#editorRoot.kl-live-preview .cm-scroller {
+/* Keep the old host gutters inside the scroll viewport so ink can overhang. */
+#editorRoot .cm-scroller {
   font-family: inherit;
   line-height: inherit;
 }
@@ -130,7 +131,7 @@ body {
   z-index: 2;
   box-sizing: border-box;
   height: var(--kl-title-header-height);
-  padding: 0 0 8px;
+  padding: 0 var(--kl-body-inset) 8px;
   background: var(--kl-shell-bg);
 }
 
@@ -164,25 +165,35 @@ body {
 .cm-content {
   box-sizing: border-box;
   min-height: 100%;
-  padding-top: var(--kl-title-header-height) !important;
+  padding: var(--kl-title-header-height) var(--kl-body-inset) 0 !important;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
-/* CodeMirror's line-wrapping detector reads .cm-content itself. Keep a
-   pre-wrap fallback for WebViews that do not support white-space: break-spaces. */
-.cm-content.cm-lineWrapping {
+/* Keep CM's wrapping detector and trailing space handling on the content node. */
+#editorRoot .cm-content.cm-lineWrapping {
   min-width: 0;
   flex-shrink: 1;
   white-space: pre-wrap;
-}
-
-.cm-line {
-  max-width: 100%;
-  padding: 0 !important;
-  white-space: pre-wrap;
+  white-space: break-spaces;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+#editorRoot .cm-line {
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 0;
+  white-space: inherit;
+  overflow-wrap: anywhere;
+}
+
+#editorRoot .cm-line:not(:last-child) {
+  padding-bottom: calc(var(--kl-block-after, 0px) + var(--kl-paragraph, 0px)) !important;
+}
+
+.cm-line .kl-inline-color {
+  line-height: calc(var(--kl-line-height) * 1em + var(--kl-line-extra));
 }
 
 /* Keep live-preview block content away from its visual left edge. */
@@ -212,16 +223,18 @@ body {
 }
 
 .cm-h1 {
-  font-size: 1.68rem !important;
-  line-height: 1.24 !important;
+  font-size: 1.68em !important;
+  line-height: calc(1.24em + var(--kl-line-extra)) !important;
   padding-top: 0 !important;
+  --kl-block-after: 10px;
   padding-bottom: 10px !important;
 }
 
 .cm-h2 {
-  font-size: 1.42rem !important;
-  line-height: 1.30 !important;
+  font-size: 1.42em !important;
+  line-height: calc(1.30em + var(--kl-line-extra)) !important;
   padding-top: 14px !important;
+  --kl-block-after: 7px;
   padding-bottom: 7px !important;
 }
 
@@ -229,6 +242,7 @@ body {
   font-size: 1.17em !important;
   line-height: inherit !important;
   padding-top: 12px !important;
+  --kl-block-after: 6px;
   padding-bottom: 6px !important;
 }
 
@@ -236,6 +250,7 @@ body {
   font-size: 1em !important;
   line-height: inherit !important;
   padding-top: 12px !important;
+  --kl-block-after: 6px;
   padding-bottom: 6px !important;
 }
 
@@ -243,6 +258,7 @@ body {
   font-size: 0.83em !important;
   line-height: inherit !important;
   padding-top: 12px !important;
+  --kl-block-after: 6px;
   padding-bottom: 6px !important;
 }
 
@@ -250,6 +266,7 @@ body {
   font-size: 0.67em !important;
   line-height: inherit !important;
   padding-top: 12px !important;
+  --kl-block-after: 6px;
   padding-bottom: 6px !important;
 }
 

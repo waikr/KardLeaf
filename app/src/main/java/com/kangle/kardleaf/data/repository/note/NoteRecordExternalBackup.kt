@@ -1,5 +1,8 @@
 package com.kangle.kardleaf.data.repository.note
 
+import com.kangle.kardleaf.data.repository.MarkorPassword
+import com.kangle.kardleaf.data.repository.MarkorPasswordRequired
+import com.kangle.kardleaf.data.repository.isJenc
 import android.content.Context
 import android.os.SystemClock
 import androidx.documentfile.provider.DocumentFile
@@ -12,6 +15,8 @@ import com.kangle.kardleaf.data.database.NoteHistoryEntity
 import com.kangle.kardleaf.data.database.NoteRemarkDao
 import com.kangle.kardleaf.data.database.NoteRemarkEntity
 import com.kangle.kardleaf.data.utils.KardLeafLog
+import com.kangle.kardleaf.data.utils.EditorBackTrace
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -23,36 +28,33 @@ import java.util.UUID
 
 /**
  * `.KardLeaf/{remarks,history}` 是备注与历史版本的主数据，Room 仅为查询缓存。
- *
- * 旧版本已经写出的 v1 镜像文件保持兼容。首次打开未带 store 元数据的仓库时，
- * 先合并旧镜像与该仓库 Room，安全发布完整文件后再写 store 元数据；之后始终以
- * 外部文件为准。所有文件 IO 与 Room 缓存替换都由同一 Mutex 串行。
+ * 文件 IO 与 Room 缓存替换由同一 Mutex 串行。
  */
 internal class NoteRecordExternalBackup(
     private val context: Context,
     private val database: AppDatabase,
+    private val markor: MarkorPassword,
+    private val notePassword: suspend (com.kangle.kardleaf.data.database.NoteEntity) -> String,
     private val historyDao: NoteHistoryDao,
     private val remarkDao: NoteRemarkDao,
     private val onExternalWrite: () -> Unit,
-    private val externalReadOnly: () -> Boolean = { false },
     private val externalRefreshPaused: () -> Boolean = { false },
 ) {
     private val gson = Gson()
-    private val mutex = s3FileMutex
+    private val mutex = syncFileMutex
 
     @Volatile
     private var rootDir: DocumentFile? = null
 
-    private var loadedSignature: Map<String, FileSignature>? = null
+    private val recordPasswords = mutableMapOf<String, String>()
+    private var lockedRecords = LockedRecords()
+    @Volatile private var loadedSignature: Map<String, FileSignature>? = null
+
+    internal fun needsSyncReload() = loadedSignature == null && externalRefreshPaused()
 
     private data class FileSignature(
         val modifiedAtMs: Long,
         val length: Long,
-    )
-
-    private data class StoreMeta(
-        @field:SerializedName(value = "version", alternate = ["a"])
-        val version: Int = STORE_VERSION,
     )
 
     private data class RemarkPayload(
@@ -97,43 +99,27 @@ internal class NoteRecordExternalBackup(
 
     fun onRootChanged(root: DocumentFile?) {
         rootDir = root
+        recordPasswords.clear()
+        lockedRecords = LockedRecords()
         loadedSignature = null
     }
 
-    suspend fun loadFromExternalStore(): Boolean =
+    suspend fun loadFromExternalStore(fromSync: Boolean = false): Boolean =
         withContext(Dispatchers.IO) {
-            mutex.withLock { loadFromExternalStoreLocked() }
+            mutex.withLock { loadFromExternalStoreLocked(fromSync) }
         }
 
-    internal suspend fun withS3FileAccess(applying: Boolean, block: suspend () -> Unit) = mutex.withLock {
+    internal suspend fun withSyncFileAccess(applying: Boolean, block: suspend () -> Unit) = mutex.withLock {
         try { block() } finally { if (applying) loadedSignature = null }
     }
 
-    internal suspend fun refreshAfterS3(): Boolean = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            // Remote absence of records.json must not trigger legacy Room-to-file migration.
-            try {
-                val root = rootDir ?: return@withLock false
-                val appDir = strictChildren(root).firstOrNull { it.name == BACKUP_DIR_NAME }
-                val children = appDir?.let(::strictChildren).orEmpty()
-                val histories = readAllHistory(children.firstOrNull { it.name == HISTORY_DIR_NAME }?.let(::strictChildren) ?: emptyArray())
-                val remarks = readAllRemarks(children.firstOrNull { it.name == REMARKS_DIR_NAME }?.let(::strictChildren) ?: emptyArray())
-                readStoreMeta(rootDir ?: return@withLock false)
-                validateUniqueIds(histories.map { it.id }, "history")
-                validateUniqueIds(remarks.map { it.id }, "remarks")
-                replaceRoomCache(histories, remarks)
-                loadedSignature = snapshotSignature()
-                true
-            } catch (_: Exception) { loadedSignature = null; false }
-        }
-    }
-
-    suspend fun refreshFromExternalIfChanged(): Boolean =
+    suspend fun refreshFromExternalIfChanged(requireAll: Boolean = false): Boolean =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                val signature = snapshotSignature()
-                if (signature == loadedSignature) return@withLock true
-                loadFromExternalStoreLocked()
+                if (snapshotSignature() != loadedSignature || (requireAll && lockedRecords.any)) {
+                    if (!loadFromExternalStoreLocked()) return@withLock false
+                }
+                !requireAll || !lockedRecords.any
             }
         }
 
@@ -147,13 +133,27 @@ internal class NoteRecordExternalBackup(
             syncFromRoom(noteIds) { syncHistoryFile(it) }
         }
 
-    /** 仅供明确的旧数据提升、手工备份导入和全局清理使用，仓库绑定绝不调用。 */
+    // Publish records while both versions of the note still exist. A retry may
+    // find one record already rekeyed and the other still under the old path.
+    suspend fun convertRecords(key: String, historyId: String?, remarkId: String?, password: String?) {
+        syncFromRoom(arrayOf(key)) {
+            if (historyId != null) writeHistoryFile(key, historyDao.getHistoryList(historyId), historyId, password)
+            if (remarkId != null) writeRemarksFile(key, remarkDao.getRemarksList(remarkId), remarkId, password)
+        }
+    }
+
+    suspend fun forgetRemovedPasswords() = mutex.withLock {
+        recordPasswords.entries.removeAll { !markor.accepts(it.value) }
+        loadedSignature = null
+    }
+
     suspend fun syncFullFromRoom() =
         withContext(Dispatchers.IO) {
             mutex.withLock {
+                check(!externalRefreshPaused()) { "同步尚未完成，历史和备注文件未修改" }
+                check(!lockedRecords.any && loadedSignature != null) { "请先读取并解锁历史和备注，再进行全量写回" }
                 try {
                     writeFullSnapshot(historyDao.getAllHistory(), remarkDao.getAllRemarks())
-                    writeStoreMeta()
                     loadedSignature = snapshotSignature()
                 } catch (error: Exception) {
                     loadedSignature = null
@@ -170,7 +170,12 @@ internal class NoteRecordExternalBackup(
         val ids = noteIds.filterNotNull().filter { it.isNotBlank() }.distinct()
         if (ids.isEmpty()) return
         val startedAt = SystemClock.elapsedRealtime()
+        val trace = coroutineContext[EditorBackTrace]
+        trace?.mark("recordDispatch")
         mutex.withLock {
+            trace?.mark("recordLock")
+            // Publication invalidates this snapshot. Once reloaded, note indexing need not block record writes.
+            check(!needsSyncReload()) { "同步尚未完成，历史和备注文件未修改" }
             try {
                 ids.forEach { sync(it) }
                 // Each successful publication updates only its own signature. Scanning here
@@ -184,40 +189,34 @@ internal class NoteRecordExternalBackup(
         }
     }
 
-    private suspend fun loadFromExternalStoreLocked(): Boolean {
-        if (externalRefreshPaused()) return false
+    private suspend fun loadFromExternalStoreLocked(fromSync: Boolean = false): Boolean {
+        if (!fromSync && externalRefreshPaused()) return false
         val root = rootDir ?: return false
         return try {
-            recoverInterruptedWrites(resolveDir(REMARKS_DIR_NAME, create = false))
-            recoverInterruptedWrites(resolveDir(HISTORY_DIR_NAME, create = false))
-            val meta = readStoreMeta(root)
-            val externalHistory = readAllHistory()
-            val externalRemarks = readAllRemarks()
-            val authoritative = meta != null || externalReadOnly()
-            val histories =
-                if (authoritative) {
-                    validateUniqueIds(externalHistory.map { it.id }, "history")
-                    externalHistory
-                } else {
-                    mergeHistoryRecords(externalHistory, historyDao.getAllHistory())
-                }
-            val remarks =
-                if (authoritative) {
-                    validateUniqueIds(externalRemarks.map { it.id }, "remarks")
-                    externalRemarks
-                } else {
-                    mergeRemarkRecords(externalRemarks, remarkDao.getAllRemarks())
-                }
-
-            if (!authoritative) {
-                writeFullSnapshot(histories, remarks)
-                writeStoreMeta()
+            val dirs = if (fromSync) {
+                strictChildren(root).firstOrNull { it.name == BACKUP_DIR_NAME }?.let(::strictChildren).orEmpty()
+            } else {
+                recoverInterruptedWrites(resolveDir(REMARKS_DIR_NAME, create = false))
+                recoverInterruptedWrites(resolveDir(HISTORY_DIR_NAME, create = false))
+                null
             }
+            fun files(name: String) = dirs?.let { children ->
+                children.firstOrNull { it.name == name }?.let(::strictChildren) ?: emptyArray()
+            }
+            recordPasswords.clear()
+            val locks = LockedRecords()
+            val histories = readAllHistory(files(HISTORY_DIR_NAME), locks)
+            val remarks = readAllRemarks(files(REMARKS_DIR_NAME), locks)
+            validateUniqueIds(histories.map { it.id }, "history")
+            validateUniqueIds(remarks.map { it.id }, "remarks")
             replaceRoomCache(histories, remarks)
+            lockedRecords = locks
             loadedSignature = snapshotSignature()
+            removeLegacyMarker()
             true
         } catch (error: Exception) {
             loadedSignature = null
+            if (error is kotlinx.coroutines.CancellationException) throw error
             KardLeafLog.e(TAG, "External record store load failed root=${root.uri}", error)
             false
         }
@@ -246,6 +245,7 @@ internal class NoteRecordExternalBackup(
 
     private suspend fun syncHistoryFile(noteId: String) {
         val history = historyDao.getHistoryList(noteId)
+        coroutineContext[EditorBackTrace]?.mark("historyQuery")
         if (history.isEmpty()) {
             deleteRecordFile(HISTORY_DIR_NAME, noteId)
             return
@@ -253,7 +253,7 @@ internal class NoteRecordExternalBackup(
         writeHistoryFile(noteId, history)
     }
 
-    private fun writeFullSnapshot(
+    private suspend fun writeFullSnapshot(
         histories: List<NoteHistoryEntity>,
         remarks: List<NoteRemarkEntity>,
     ) {
@@ -265,38 +265,77 @@ internal class NoteRecordExternalBackup(
         pruneStaleFiles(resolveDir(HISTORY_DIR_NAME, create = false), historyByNote.keys)
     }
 
-    private fun writeRemarksFile(
+    private suspend fun writeRemarksFile(
         noteId: String,
         remarks: List<NoteRemarkEntity>,
+        sourceId: String? = null,
+        password: String? = null,
     ) {
         val payload =
             RemarksFilePayload(
                 noteId = noteId,
                 remarks = remarks.map { RemarkPayload(it.id, it.content, it.createdAtMs, it.updatedAtMs) },
             )
-        writeJsonFile(REMARKS_DIR_NAME, noteId, payload)
+        writeJsonFile(REMARKS_DIR_NAME, noteId, payload, sourceId, password)
     }
 
-    private fun writeHistoryFile(
+    private suspend fun writeHistoryFile(
         noteId: String,
         history: List<NoteHistoryEntity>,
+        sourceId: String? = null,
+        password: String? = null,
     ) {
         val payload =
             HistoryFilePayload(
                 noteId = noteId,
                 versions = history.map { HistoryVersionPayload(it.id, it.title, it.content, it.savedAtMs) },
             )
-        writeJsonFile(HISTORY_DIR_NAME, noteId, payload)
+        writeJsonFile(HISTORY_DIR_NAME, noteId, payload, sourceId, password)
     }
 
-    private fun writeJsonFile(
+    private suspend fun writeJsonFile(
         subDirName: String,
         noteId: String,
         payload: Any,
+        sourceId: String?,
+        conversionPassword: String?,
     ) {
+        val trace = coroutineContext[EditorBackTrace]
         val dir = resolveDir(subDirName, create = true) ?: throw IOException("Cannot create $subDirName")
+        trace?.mark("recordDir")
         val fileName = backupFileName(noteId)
-        val published = writeSafely(dir, fileName, gson.toJson(payload).toByteArray(Charsets.UTF_8))
+        val path = "$subDirName/$fileName"
+        if (sourceId == null && loadedSignature == null && path !in recordPasswords) {
+            // The store may be waiting for another password. Never replace unread ciphertext.
+            dir.findFile(fileName)?.let { readRecord(it, subDirName) }
+        }
+        lockedRecords.requireWritable(path)
+        if (sourceId == noteId && recordPasswords[path] == conversionPassword) return
+        val password = when {
+            sourceId != null -> conversionPassword
+            path in recordPasswords -> recordPasswords.getValue(path)
+            else -> {
+                val note = database.noteDao().getNoteShellByRecordKey(noteId)
+                if (noteId.isJenc() || note?.filePath?.isJenc() == true) notePassword(checkNotNull(note)) else null
+            }
+        }
+        trace?.mark("recordCheck")
+        val bytes = gson.toJson(payload).toByteArray(Charsets.UTF_8)
+        val output = if (password != null) markor.encrypt(bytes, password) else bytes
+        if (sourceId != null && sourceId != noteId) {
+            // Move the old payload first so a crash never leaves duplicate record IDs.
+            // Until publication, its embedded noteId still points to the source.
+            val oldName = backupFileName(sourceId)
+            lockedRecords.requireWritable("$subDirName/$oldName")
+            dir.findFile(oldName)?.let { old ->
+                check(dir.findFile(fileName) == null && old.renameTo(fileName)) { "历史或备注目标冲突" }
+            }
+            recordPasswords.remove("$subDirName/$oldName")
+            loadedSignature = updatedRecordSignature(loadedSignature, "$subDirName/$oldName", null)
+        }
+        trace?.mark("recordEncode")
+        val published = writeSafely(dir, fileName, output, trace)
+        if (password == null) recordPasswords.remove(path) else recordPasswords[path] = password
         loadedSignature = updatedRecordSignature(
             loadedSignature,
             "$subDirName/$fileName",
@@ -304,24 +343,38 @@ internal class NoteRecordExternalBackup(
         )
     }
 
-    private fun writeStoreMeta() {
-        val dir = resolveBackupRoot(create = true) ?: throw IOException("Cannot create .KardLeaf")
-        writeSafely(dir, STORE_META_FILE, gson.toJson(StoreMeta()).toByteArray(Charsets.UTF_8))
+    private fun removeLegacyMarker() {
+        try {
+            val dir = resolveBackupRoot(create = false) ?: return
+            val marker = "records.json"
+            dir.listFiles().forEach { file ->
+                val name = file.name
+                if ((name == marker || name == backupName(marker)) && file.isFile) {
+                    if (file.delete()) onExternalWrite()
+                    else KardLeafLog.w(TAG, "Could not remove obsolete record marker")
+                }
+            }
+        } catch (error: Exception) {
+            KardLeafLog.w(TAG, "Could not remove obsolete record marker", error)
+        }
     }
 
     private fun writeSafely(
         dir: DocumentFile,
         fileName: String,
         bytes: ByteArray,
+        trace: EditorBackTrace?,
     ): DocumentFile {
         val startedAt = SystemClock.elapsedRealtime()
         require(bytes.size <= MAX_JSON_FILE_BYTES) { "$fileName is too large" }
         recoverFile(dir, fileName)
+        trace?.mark("recordRecovery")
         val temp =
             dir.createFile(BINARY_MIME, ".$fileName.${UUID.randomUUID()}$TEMP_FILE_SUFFIX")
                 ?: throw IOException("Cannot create temporary file for $fileName")
         val backupName = backupName(fileName)
         val preparedAt = SystemClock.elapsedRealtime()
+        trace?.mark("createTemp")
         val writtenAt: Long
         val verifiedAt: Long
         val current: DocumentFile?
@@ -329,13 +382,18 @@ internal class NoteRecordExternalBackup(
             context.contentResolver.openOutputStream(temp.uri, "wt")?.use { it.write(bytes) }
                 ?: throw IOException("Cannot open temporary file for $fileName")
             writtenAt = SystemClock.elapsedRealtime()
+            trace?.mark("writeTemp")
             if (!readBytes(temp).contentEquals(bytes)) throw IOException("Temporary file verification failed for $fileName")
             verifiedAt = SystemClock.elapsedRealtime()
+            trace?.mark("verifyTemp")
 
             val staleBackup = dir.findFile(backupName)?.takeIf { it.isFile }
             if (staleBackup != null && !staleBackup.delete()) throw IOException("Cannot remove stale backup for $fileName")
+            trace?.mark("checkBackup")
             current = dir.findFile(fileName)?.takeIf { it.isFile }
+            trace?.mark("findRecord")
             if (current != null && !current.renameTo(backupName)) throw IOException("Cannot back up $fileName")
+            trace?.mark("renameBackup")
             if (!temp.renameTo(fileName)) {
                 current?.renameTo(fileName)
                 throw IOException("Cannot publish $fileName")
@@ -345,7 +403,9 @@ internal class NoteRecordExternalBackup(
             throw error
         }
         // temp now names the committed file. Post-publication failures must never delete it.
+        trace?.mark("publishRecord")
         current?.delete()
+        trace?.mark("deleteBackup")
         onExternalWrite()
         KardLeafLog.d(
             TAG,
@@ -361,6 +421,7 @@ internal class NoteRecordExternalBackup(
         noteId: String,
     ) {
         val fileName = backupFileName(noteId)
+        lockedRecords.requireWritable("$subDirName/$fileName")
         val dir = resolveDir(subDirName, create = false)
         if (dir != null) {
             recoverFile(dir, fileName)
@@ -370,6 +431,7 @@ internal class NoteRecordExternalBackup(
                 onExternalWrite()
             }
         }
+        recordPasswords.remove("$subDirName/$fileName")
         loadedSignature = updatedRecordSignature(loadedSignature, "$subDirName/$fileName", null)
     }
 
@@ -389,24 +451,26 @@ internal class NoteRecordExternalBackup(
         }
     }
 
-    private fun readStoreMeta(root: DocumentFile): StoreMeta? {
-        val appDir = root.findFile(BACKUP_DIR_NAME)?.takeIf { it.isDirectory } ?: return null
-        recoverFile(appDir, STORE_META_FILE)
-        val file = appDir.findFile(STORE_META_FILE)?.takeIf { it.isFile } ?: return null
-        val meta =
-            gson.fromJson(readBytes(file).toString(Charsets.UTF_8), StoreMeta::class.java)
-                ?: throw IOException("Invalid record store metadata")
-        require(meta.version == STORE_VERSION) { "Unsupported record store version ${meta.version}" }
-        return meta
+    private fun readRecord(file: DocumentFile, dir: String, locks: LockedRecords = lockedRecords): String? {
+        val bytes = readBytes(file)
+        return when (String(bytes, 0, minOf(4, bytes.size), Charsets.US_ASCII)) {
+            "U001", "V001" -> {
+                val path = "$dir/${file.name}"
+                val opened = locks.read(path) { markor.open(bytes) } ?: return null
+                recordPasswords[path] = opened.password
+                opened.bytes.decodeToString()
+            }
+            else -> bytes.decodeToString()
+        }
     }
 
-    private fun readAllRemarks(files: Array<DocumentFile>? = null): List<NoteRemarkEntity> {
+    private fun readAllRemarks(files: Array<DocumentFile>?, locks: LockedRecords): List<NoteRemarkEntity> {
         return (files ?: resolveDir(REMARKS_DIR_NAME, create = false)?.listFiles() ?: return emptyList())
             .filter { (files != null || it.isFile) && it.name.orEmpty().endsWith(JSON_SUFFIX) }
             .sortedBy { it.name }
             .flatMap { file ->
                 val payload =
-                    gson.fromJson(readBytes(file).toString(Charsets.UTF_8), RemarksFilePayload::class.java)
+                    gson.fromJson(readRecord(file, REMARKS_DIR_NAME, locks) ?: return@flatMap emptyList(), RemarksFilePayload::class.java)
                         ?: throw IOException("Invalid remarks file ${file.name}")
                 require(payload.version == FILE_VERSION) { "Unsupported remarks version ${payload.version}" }
                 require(payload.noteId.isNotBlank()) { "Blank noteId in ${file.name}" }
@@ -417,13 +481,13 @@ internal class NoteRecordExternalBackup(
             }
     }
 
-    private fun readAllHistory(files: Array<DocumentFile>? = null): List<NoteHistoryEntity> {
+    private fun readAllHistory(files: Array<DocumentFile>?, locks: LockedRecords): List<NoteHistoryEntity> {
         return (files ?: resolveDir(HISTORY_DIR_NAME, create = false)?.listFiles() ?: return emptyList())
             .filter { (files != null || it.isFile) && it.name.orEmpty().endsWith(JSON_SUFFIX) }
             .sortedBy { it.name }
             .flatMap { file ->
                 val payload =
-                    gson.fromJson(readBytes(file).toString(Charsets.UTF_8), HistoryFilePayload::class.java)
+                    gson.fromJson(readRecord(file, HISTORY_DIR_NAME, locks) ?: return@flatMap emptyList(), HistoryFilePayload::class.java)
                         ?: throw IOException("Invalid history file ${file.name}")
                 require(payload.version == FILE_VERSION) { "Unsupported history version ${payload.version}" }
                 require(payload.noteId.isNotBlank()) { "Blank noteId in ${file.name}" }
@@ -505,9 +569,6 @@ internal class NoteRecordExternalBackup(
     private fun snapshotSignature(): Map<String, FileSignature> {
         val result = linkedMapOf<String, FileSignature>()
         val appDir = resolveBackupRoot(create = false) ?: return result
-        appDir.findFile(STORE_META_FILE)?.takeIf { it.isFile }?.let {
-            result[STORE_META_FILE] = FileSignature(it.lastModified(), it.length())
-        }
         listOf(REMARKS_DIR_NAME, HISTORY_DIR_NAME).forEach { dirName ->
             appDir.findFile(dirName)?.takeIf { it.isDirectory }?.listFiles()
                 ?.filter { it.isFile && it.name.orEmpty().endsWith(JSON_SUFFIX) }
@@ -533,14 +594,7 @@ internal class NoteRecordExternalBackup(
             ?: if (create) backupRoot.createDirectory(name) else null
     }
 
-    private fun backupFileName(noteId: String): String {
-        val sanitized =
-            buildString {
-                noteId.forEach { ch -> append(if (ch.isLetterOrDigit() || ch == '-' || ch == '_') ch else '_') }
-            }.trim('_').take(40)
-        val hash = md5Hex(noteId).take(8)
-        return if (sanitized.isEmpty()) "$hash.json" else "$sanitized-$hash.json"
-    }
+    private fun backupFileName(noteId: String): String = noteRecordBackupFileName(noteId)
 
     private fun backupName(fileName: String) = ".$fileName$BACKUP_FILE_SUFFIX"
 
@@ -550,12 +604,10 @@ internal class NoteRecordExternalBackup(
             .joinToString("") { "%02x".format(it) }
 
     private companion object {
-        private val s3FileMutex = Mutex()
+        private val syncFileMutex = Mutex()
         const val TAG = "NoteRecordExternalBackup"
-        const val STORE_VERSION = 1
         const val FILE_VERSION = 1
         const val BACKUP_DIR_NAME = ".KardLeaf"
-        const val STORE_META_FILE = "records.json"
         const val REMARKS_DIR_NAME = "remarks"
         const val HISTORY_DIR_NAME = "history"
         const val JSON_SUFFIX = ".json"
@@ -563,6 +615,23 @@ internal class NoteRecordExternalBackup(
         const val BACKUP_FILE_SUFFIX = ".kardleaf-record-bak"
         const val BINARY_MIME = "application/octet-stream"
         const val MAX_JSON_FILE_BYTES = 64 * 1024 * 1024
+    }
+}
+
+/** Locked files stay on disk and out of the readable Room snapshot. */
+internal class LockedRecords {
+    private val paths = mutableSetOf<String>()
+    val any get() = paths.isNotEmpty()
+
+    fun <T> read(path: String, open: () -> T): T? = try {
+        open()
+    } catch (_: MarkorPasswordRequired) {
+        paths += path
+        null
+    }
+
+    fun requireWritable(path: String) {
+        check(path !in paths) { "请先解锁这篇笔记的历史或备注" }
     }
 }
 
@@ -575,52 +644,11 @@ internal fun <T : Any> updatedRecordSignature(
     if (signature == null) remove(key) else put(key, signature)
 }
 
-internal fun mergeHistoryRecords(
-    external: List<NoteHistoryEntity>,
-    room: List<NoteHistoryEntity>,
-): List<NoteHistoryEntity> {
-    val merged = linkedMapOf<Long, NoteHistoryEntity>()
-    (external + room).forEach { candidate ->
-        val existing = merged[candidate.id]
-        when {
-            existing == null -> merged[candidate.id] = candidate
-            existing.noteId == candidate.noteId -> {
-                if (candidate.savedAtMs >= existing.savedAtMs) merged[candidate.id] = candidate
-            }
-            else -> {
-                val newId = freshRecordId(merged.keys)
-                merged[newId] = candidate.copy(id = newId)
-            }
-        }
+internal fun noteRecordBackupFileName(noteId: String): String {
+        val sanitized =
+            buildString {
+                noteId.forEach { ch -> append(if (ch.isLetterOrDigit() || ch == '-' || ch == '_') ch else '_') }
+            }.trim('_').take(40)
+        val hash = java.security.MessageDigest.getInstance("MD5").digest(noteId.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }.take(8)
+        return if (sanitized.isEmpty()) "$hash.json" else "$sanitized-$hash.json"
     }
-    return merged.values.toList()
-}
-
-internal fun mergeRemarkRecords(
-    external: List<NoteRemarkEntity>,
-    room: List<NoteRemarkEntity>,
-): List<NoteRemarkEntity> {
-    val merged = linkedMapOf<Long, NoteRemarkEntity>()
-    (external + room).forEach { candidate ->
-        val existing = merged[candidate.id]
-        when {
-            existing == null -> merged[candidate.id] = candidate
-            existing.noteId == candidate.noteId -> {
-                if (candidate.updatedAtMs >= existing.updatedAtMs) merged[candidate.id] = candidate
-            }
-            else -> {
-                val newId = freshRecordId(merged.keys)
-                merged[newId] = candidate.copy(id = newId)
-            }
-        }
-    }
-    return merged.values.toList()
-}
-
-private fun freshRecordId(used: Set<Long>): Long {
-    var id: Long
-    do {
-        id = UUID.randomUUID().mostSignificantBits and Long.MAX_VALUE
-    } while (id == 0L || id in used)
-    return id
-}

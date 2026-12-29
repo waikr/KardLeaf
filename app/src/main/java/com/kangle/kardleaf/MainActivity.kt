@@ -1,7 +1,10 @@
 package com.kangle.kardleaf
 
+import com.kangle.kardleaf.ui.FolderLockDialogs
+import com.kangle.kardleaf.ui.LocalFolderLocks
 import com.kangle.kardleaf.data.utils.EditorOpenSession
 import com.kangle.kardleaf.data.utils.KardLeafLog
+import com.kangle.kardleaf.data.utils.EditorBackTrace
 import com.kangle.kardleaf.data.utils.KardLeafLogTags
 import android.Manifest
 import android.content.Context
@@ -46,6 +49,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.input.pointer.pointerInput
@@ -67,25 +71,26 @@ import com.kangle.kardleaf.data.repository.RoomNoteRepository
 import com.kangle.kardleaf.data.repository.VaultInfo
 import com.kangle.kardleaf.data.task.MissingTaskMarkdownFile
 import com.kangle.kardleaf.data.task.TaskMarkdownStore
-import com.kangle.kardleaf.data.sync.WebDavCloudSyncManager
+import com.kangle.kardleaf.data.sync.SyncController
+import com.kangle.kardleaf.data.sync.SyncGate
 import com.kangle.kardleaf.ui.DashboardScreen
 import com.kangle.kardleaf.ui.EditorScreen
 import com.kangle.kardleaf.ui.AppUpdateDialog
 import com.kangle.kardleaf.ui.KardLeafMotion
 import com.kangle.kardleaf.ui.MainViewModel
 import com.kangle.kardleaf.ui.NoteRefreshReason
+import com.kangle.kardleaf.ui.SyncSnackbar
+import com.kangle.kardleaf.ui.VaultExportDialog
+import com.kangle.kardleaf.data.sync.VaultExportProgress
 import com.kangle.kardleaf.ui.KardLeafCustomFeatures
 import com.kangle.kardleaf.ui.kardLeafHorizontalContentTransform
 import com.kangle.kardleaf.ui.kardLeafSharedAxisXIn
 import com.kangle.kardleaf.ui.kardLeafSharedAxisXOut
-import com.kangle.kardleaf.ui.kardLeafSharedAxisYIn
-import com.kangle.kardleaf.ui.kardLeafSharedAxisYOut
 import com.kangle.kardleaf.ui.theme.KardLeafTheme
 import com.kangle.kardleaf.widget.DailyNoteWidgetProvider
 import com.kangle.kardleaf.widget.NoteListWidgetProvider
 import com.kangle.kardleaf.widget.TaskListWidgetProvider
 import com.kangle.kardleaf.widget.WidgetPinHelper
-import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -104,22 +109,14 @@ private val STARTUP_PERF_TRACE_TAG = KardLeafLogTags.STARTUP_PERF
 private val USER_PERF_TRACE_TAG = KardLeafLogTags.USER_PERF
 private val GESTURE_TRACE_TAG = KardLeafLogTags.GESTURE_TRACE
 private const val BACK_TRACE_TAG = "KardLeafBackTrace"
-private const val WEBDAV_REALTIME_SYNC_TAG = "KardLeafWebDavRealtime"
-private const val WEBDAV_REALTIME_UPLOAD_DELAY_MS = 2_500L
-private const val WEBDAV_REALTIME_HEARTBEAT_LOG_INTERVAL_MS = 10_000L
 private const val REQUEST_OPEN_DOCUMENT_TREE = 1101
 private const val REQUEST_CREATE_SAMPLE_VAULT_PARENT = 1109
-private const val REQUEST_EXPORT_USER_DATA = 1102
-private const val REQUEST_IMPORT_USER_DATA = 1103
-private const val REQUEST_EXPORT_PRIVACY = 1104
-private const val REQUEST_IMPORT_PRIVACY = 1105
 private const val REQUEST_PICK_IMAGE_FOLDER = 1106
 private const val REQUEST_PICK_BACKUP_FOLDER = 1107
 private const val REQUEST_PICK_EDITOR_IMAGE = 1108
 private const val REQUEST_POST_NOTIFICATIONS = 1110
 private const val REQUEST_PICK_DRAWER_AVATAR = 1111
 private const val REQUEST_PICK_TASK_FOLDER = 1112
-private const val MAX_IMPORT_JSON_BYTES = 25L * 1024L * 1024L
 private const val HEATMAP_STATS_IDLE_DELAY_MS = 15_000L
 private const val PREF_LAST_DEV_BUILD_TOAST_UPDATE_MS = "last_dev_build_toast_update_ms"
 private const val EXTRA_REFRESH_SWITCHED_VAULT = "refresh_switched_vault"
@@ -159,25 +156,28 @@ class MainActivity : FragmentActivity() {
     private var hasCompletedFirstResume = false
     private var isRootFolderReady = false
     private var hasPassedFirstPreDraw = false
-    private var pendingUserDataExport: String? = null
-    private var pendingPrivacyExport: String? = null
     private var pendingImageFolderPicker: ((Uri) -> Unit)? = null
+    private val exportProgress = MutableStateFlow<VaultExportProgress?>(null)
+    private var exportJob: Job? = null
     private var pendingBackupFolderPicker: ((Uri) -> Unit)? = null
     private var pendingEditorImagePicker: ((Uri) -> Unit)? = null
     private var editorImagePickerLaunchElapsedMs = 0L
-    private var webDavRealtimeSyncJob: Job? = null
-    private var s3RealtimeSyncJob: Job? = null
-    private val s3SyncManager by lazy {
-        com.kangle.kardleaf.data.sync.S3CloudSyncManager(applicationContext, prefsManager,
+    private var cloudSyncJob: Job? = null
+    private val syncController by lazy {
+        SyncController(applicationContext, prefsManager,
             localAccess = { applying, block ->
                 check(isRootFolderReady) { "笔记库尚未准备完成" }
-                viewModel.withS3LocalAccess(applying, block)
+                viewModel.withSyncLocalAccess(applying, block)
             },
-            refresh = { viewModel.refreshAfterS3() },
+            openedRoot = { viewModel.syncRoot(it) },
+            registeredRoot = { repository.registeredSyncRoot(it) },
+            foldersUnlocked = viewModel.folderLocks.unlocked,
+            refresh = viewModel::refreshAfterSync,
+            editing = { viewModel.editorBusy },
         )
     }
     private var appUpdateCheckJob: Job? = null
-    private val automaticUpdateReleaseRequest = MutableStateFlow<AppReleaseInfo?>(null)
+    private val automaticUpdateReleaseRequest = MutableStateFlow<List<AppReleaseInfo>?>(null)
     private var sampleVaultCleanupPromptJob: Job? = null
     private var latestSampleVaultUri: Uri? = null
     private val sampleVaultCleanupPromptRequest = MutableStateFlow(0L)
@@ -308,6 +308,10 @@ class MainActivity : FragmentActivity() {
 
     private fun openNotePathWithSelectedKernel(notePath: String) {
         if (notePath.isBlank()) return
+        if (com.kangle.kardleaf.data.repository.FolderLock.contains(notePath)) {
+            viewModel.openNoteByPath(notePath)
+            return
+        }
         lifecycleScope.launch {
             val note = repository.getNote(notePath)
             if (note != null) {
@@ -351,15 +355,6 @@ class MainActivity : FragmentActivity() {
         startActivityForResult(intent, REQUEST_PICK_DRAWER_AVATAR)
     }
 
-    private fun launchCreateJsonDocument(fileName: String, requestCode: Int) {
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/json"
-            putExtra(Intent.EXTRA_TITLE, fileName)
-        }
-        startActivityForResult(intent, requestCode)
-    }
-
     private fun requestInitialNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (prefsManager.wasNotificationPermissionRequested()) return
@@ -371,20 +366,11 @@ class MainActivity : FragmentActivity() {
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_POST_NOTIFICATIONS)
     }
 
-    private fun launchOpenJsonDocument(requestCode: Int) {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/*"))
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivityForResult(intent, requestCode)
-    }
-
     private fun handleRootFolderSelected(uri: Uri) {
         persistTreePermission(uri)
         val previousRoot = prefsManager.getRootUri()
-        prefsManager.activateVault(uri.toString(), resolveVaultDisplayName(uri))
+        val known = prefsManager.getVaults().find { it.uri == uri.toString() }
+        prefsManager.activateVault(uri.toString(), known?.displayName ?: resolveVaultDisplayName(uri))
         if (previousRoot != uri.toString()) {
             restartForVaultSwitch()
         } else {
@@ -456,7 +442,7 @@ class MainActivity : FragmentActivity() {
         val deletingActiveVault = prefsManager.getRootUri() == vault.uri
         val fallback = prefsManager.getVaults().firstOrNull { it.uri != vault.uri }
         if (deletingActiveVault && fallback != null) {
-            prefsManager.activateVault(fallback.uri, fallback.displayName)
+        prefsManager.activateVault(fallback.uri, fallback.displayName)
         }
         prefsManager.removeVault(vault.uri)
         AppDatabase.deleteDatabase(applicationContext, vault.databaseName)
@@ -464,6 +450,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun restartForVaultSwitch(sampleVaultUri: Uri? = null) {
+        viewModel.folderLocks.lock()
         vaultChangeObserver?.stop()
         startActivity(
             Intent(this, MainActivity::class.java).apply {
@@ -690,112 +677,6 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
 - [ ] 试试 Markdown 预览
 """.trimIndent()
 
-    private fun handleUserDataExportUri(uri: Uri) {
-        val backup = pendingUserDataExport
-        pendingUserDataExport = null
-        if (backup != null) {
-            runCatching {
-                contentResolver.openOutputStream(uri)?.use { stream ->
-                    stream.write(backup.toByteArray(Charsets.UTF_8))
-                } ?: error("Cannot open export file")
-            }.onSuccess {
-                showToast("导出完成")
-            }.onFailure { error ->
-                showToast(error.message ?: "导出失败")
-            }
-        }
-    }
-
-    private fun handleUserDataImportUri(uri: Uri) {
-        lifecycleScope.launch {
-            readImportJson(uri).onSuccess { json ->
-                viewModel.importUserDataBackup(
-                    json = json,
-                    onSuccess = {
-                        showToast("导入完成")
-                    },
-                    onError = { error ->
-                        showToast(error)
-                    },
-                )
-            }.onFailure { error ->
-                showToast(error.message ?: "导入失败")
-            }
-        }
-    }
-
-    private fun handlePrivacyExportUri(uri: Uri) {
-        val backup = pendingPrivacyExport
-        pendingPrivacyExport = null
-        if (backup != null) {
-            runCatching {
-                contentResolver.openOutputStream(uri)?.use { stream ->
-                    stream.write(backup.toByteArray(Charsets.UTF_8))
-                } ?: error("Cannot open export file")
-            }.onSuccess {
-                showToast("隐私笔记导出完成")
-            }.onFailure { error ->
-                showToast(error.message ?: "导出失败")
-            }
-        }
-    }
-
-    private fun handlePrivacyImportUri(uri: Uri) {
-        lifecycleScope.launch {
-            readImportJson(uri).onSuccess { json ->
-                viewModel.importPrivacyNotes(
-                    json = json,
-                    onSuccess = { count -> showToast("已导入 $count 条隐私笔记") },
-                    onError = { error -> showToast(error) },
-                )
-            }.onFailure { error ->
-                showToast(error.message ?: "导入失败")
-            }
-        }
-    }
-
-    private suspend fun readImportJson(uri: Uri): Result<String> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val declaredSize = queryOpenableSize(uri)
-                if (declaredSize != null && declaredSize > MAX_IMPORT_JSON_BYTES) {
-                    error(importJsonTooLargeMessage())
-                }
-
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                var totalBytes = 0L
-                val input = contentResolver.openInputStream(uri) ?: error("Cannot open import file")
-                input.use { stream ->
-                    while (true) {
-                        val read = stream.read(buffer)
-                        if (read < 0) break
-                        totalBytes += read
-                        if (totalBytes > MAX_IMPORT_JSON_BYTES) {
-                            error(importJsonTooLargeMessage())
-                        }
-                        output.write(buffer, 0, read)
-                    }
-                }
-                output.toString(Charsets.UTF_8.name())
-            }
-        }
-
-    private fun queryOpenableSize(uri: Uri): Long? =
-        runCatching {
-            contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (sizeIndex < 0 || !cursor.moveToFirst() || cursor.isNull(sizeIndex)) {
-                    null
-                } else {
-                    cursor.getLong(sizeIndex).takeIf { it >= 0L }
-                }
-            }
-        }.getOrNull()
-
-    private fun importJsonTooLargeMessage(): String =
-        "导入文件过大，最大支持 ${MAX_IMPORT_JSON_BYTES / 1024L / 1024L} MB"
-
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -810,10 +691,6 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
         when (requestCode) {
             REQUEST_OPEN_DOCUMENT_TREE -> handleRootFolderSelected(uri)
             REQUEST_CREATE_SAMPLE_VAULT_PARENT -> handleCreateSampleVaultParentSelected(uri)
-            REQUEST_EXPORT_USER_DATA -> handleUserDataExportUri(uri)
-            REQUEST_IMPORT_USER_DATA -> handleUserDataImportUri(uri)
-            REQUEST_EXPORT_PRIVACY -> handlePrivacyExportUri(uri)
-            REQUEST_IMPORT_PRIVACY -> handlePrivacyImportUri(uri)
             REQUEST_PICK_IMAGE_FOLDER -> pendingImageFolderPicker?.invoke(uri).also { pendingImageFolderPicker = null }
             REQUEST_PICK_BACKUP_FOLDER -> pendingBackupFolderPicker?.invoke(uri).also { pendingBackupFolderPicker = null }
             REQUEST_PICK_TASK_FOLDER -> {
@@ -863,12 +740,12 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
 
         metadataManager = MetadataManager(applicationContext)
         prefsManager = PrefsManager(applicationContext)
-        prefsManager.getRootUri()?.let { rawUri ->
-            runCatching { Uri.parse(rawUri) }
-                .onSuccess { uri -> prefsManager.registerVault(rawUri, resolveVaultDisplayName(uri)) }
-        }
         KardLeafLog.initialize(applicationContext, prefsManager.isAppLoggingEnabled())
         repository = RoomNoteRepository(applicationContext, metadataManager, prefsManager)
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, folderScreenOff, android.content.IntentFilter(Intent.ACTION_SCREEN_OFF),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         KardLeafLog.d(
             STARTUP_PERF_TRACE_TAG,
             "activity repository ready elapsed=${SystemClock.elapsedRealtime() - startupStartMs}ms rootUriSaved=${prefsManager.getRootUri() != null}",
@@ -879,7 +756,7 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                 scope = lifecycleScope,
                 onChanged = { changedUri ->
                     prefsManager.getRootUri()?.let { root ->
-                        if (com.kangle.kardleaf.data.sync.S3SyncGate.activeRoot != root) prefsManager.s3Preferences.markDirty(root)
+                        if (SyncGate.activeRoot != root) prefsManager.syncPreferences.markDirty(root)
                     }
                     viewModel.onExternalVaultChanged(
                         forceContentReloadFallback = true,
@@ -904,8 +781,9 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                 scanWhenDatabaseEmpty = false,
             ) {
                 isRootFolderReady = true
-                viewModel.refreshNotes(
+                val refresh = viewModel.refreshNotes(
                     showVaultSwitchProgress = refreshAfterSwitch,
+                    syncController = syncController,
                     reason =
                         if (refreshAfterSwitch) {
                             NoteRefreshReason.VAULT_SWITCH_REFRESH
@@ -913,6 +791,12 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                             NoteRefreshReason.COLD_START_REFRESH
                         },
                 )
+                lifecycleScope.launch {
+                    refresh.join()
+                    repository.isIndexing.first { !it }
+                    saveDeviceSettings()
+                    maybeRunAutoBackup()
+                }
                 vaultChangeObserver?.start(savedRootUri)
                 inspectMissingTaskFile()
             }
@@ -920,7 +804,6 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
             viewModel.resetPermissionNeeded()
         }
 
-        maybeRunAutoBackup()
         requestInitialNotificationPermissionIfNeeded()
         intent.getStringExtra(EXTRA_SAMPLE_VAULT_URI)?.let { scheduleSampleVaultCleanupPrompt(Uri.parse(it)) }
 
@@ -931,7 +814,9 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
         setContent {
             var themeRevision by remember { mutableStateOf(0) }
             var drawerSettingsRevision by remember { mutableStateOf(0) }
+            var openCloudSync by remember { mutableStateOf(false) }
             var vaultRegistryRevision by remember { mutableStateOf(0) }
+            var openImportedVault by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
             LaunchedEffect(Unit) {
                 KardLeafLog.d(
                     STARTUP_PERF_TRACE_TAG,
@@ -945,16 +830,19 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                 if (!appUnlocked) {
                     AppPasswordLockScreen { appUnlocked = true }
                 } else {
+                val locks = viewModel.folderLocks
+                FolderLockDialogs(locks, this@MainActivity, viewModel::manageMarkorPasswords)
+                com.kangle.kardleaf.ui.MarkorDialogs(viewModel)
+                androidx.compose.runtime.key(locks.revision) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
                 ) {
                     val isEditorOpen by viewModel.isEditorOpen.collectAsState()
                     val isLoading by viewModel.isLoading.collectAsState()
-                    val automaticUpdateRelease by automaticUpdateReleaseRequest.collectAsState()
+                    val automaticUpdateReleases by automaticUpdateReleaseRequest.collectAsState()
                     val editorTransitionState = remember { MutableTransitionState(false) }
                     var isEditorExitPending by remember { mutableStateOf(false) }
-                    var showPrivacy by remember { mutableStateOf(false) }
                     val currentScreen by viewModel.currentScreen.collectAsState()
                     val currentFilter by viewModel.currentFilter.collectAsState()
                     val homeBottomToolbarButtonSizeDp by viewModel.homeBottomToolbarButtonSizeDp.collectAsState()
@@ -969,9 +857,9 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                     val yamlTags by viewModel.yamlTags.collectAsState()
                     val folderOrderVersion by viewModel.folderManagerOrderVersion.collectAsState()
 
-                    automaticUpdateRelease?.let { release ->
+                    automaticUpdateReleases?.let { releases ->
                         AppUpdateDialog(
-                            result = AppUpdateCheckResult.UpdateAvailable(release),
+                            result = AppUpdateCheckResult.UpdateAvailable(releases),
                             settingsEnglish = prefsManager.getAppLanguage() == "en",
                             onDismiss = { automaticUpdateReleaseRequest.value = null },
                         )
@@ -979,6 +867,12 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
 
                     val registeredVaults = remember(vaultRegistryRevision) { prefsManager.getVaults() }
                     val activeVault = remember(vaultRegistryRevision) { prefsManager.getActiveVault() }
+                    LaunchedEffect(currentScreen, openImportedVault) {
+                        if (openImportedVault && currentScreen == MainViewModel.Screen.Dashboard) {
+                            openImportedVault = false
+                            if (prefsManager.getRootUri() == null) registeredVaults.firstOrNull()?.let(::switchVault)
+                        }
+                    }
                     var dashboardFilterReturnScreen by androidx.compose.runtime.remember {
                         androidx.compose.runtime.mutableStateOf<MainViewModel.Screen?>(null)
                     }
@@ -1036,6 +930,7 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                     var editorOpenCount by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(0) }
                     var lastEditorOpenDocumentKey by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
                     var perceivedEditorCloseStartMs by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Long?>(null) }
+                    var editorBackTrace by remember { mutableStateOf<EditorBackTrace?>(null) }
 
                     LaunchedEffect(isEditorOpen) {
                         if (isEditorOpen) {
@@ -1065,6 +960,7 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                 )
                             }
                             isEditorExitPending = false
+                            editorBackTrace?.mark("animation")
                             viewModel.finishEditorCloseAnimation()
                         } else if (
                             editorTransitionState.isIdle &&
@@ -1155,6 +1051,11 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                     LaunchedEffect(isEditorOpen) {
                         if (!isEditorOpen) {
                             val start = perceivedEditorCloseStartMs ?: return@LaunchedEffect
+                            editorBackTrace?.let { trace ->
+                                editorBackTrace = null
+                                trace.mark("dashboardEffect")
+                                launch { withFrameNanos { trace.report("nextFrame") } }
+                            }
                             KardLeafLog.d(
                                 USER_PERF_TRACE_TAG,
                                 "editorClose humanSettledSchedule effectDelay=${SystemClock.elapsedRealtime() - start}ms wait=330ms",
@@ -1375,6 +1276,13 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                         gesturesEnabled = !isEditorOpen && drawerState.isOpen,
                         drawerContent = {
                             androidx.compose.runtime.key(drawerSettingsRevision, drawerAvatarRevision) {
+                                androidx.compose.runtime.CompositionLocalProvider(
+                                    LocalFolderLocks provides locks,
+                                    com.kangle.kardleaf.ui.LocalMarkorAction provides { request ->
+                                        viewModel.markorRequest.value = request
+                                        scope.launch { drawerState.close() }
+                                    },
+                                ) {
                                 com.kangle.kardleaf.ui.AppDrawerContent(
                                     currentScreen = currentScreen,
                                     currentFilter = currentFilter,
@@ -1498,10 +1406,6 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                 onShowOnboarding = {
                                     closeDrawerThen { showOnboarding = true }
                                 },
-                                    onOpenPrivacy = {
-                                        clearTemporaryDashboardReturn()
-                                        closeDrawerThen { showPrivacy = true }
-                                    },
                                     onPickDrawerAvatar = { launchDrawerAvatarPicker() },
                                     onSaveDrawerName = { name ->
                                         prefsManager.saveDrawerName(name)
@@ -1512,6 +1416,7 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                         themeRevision++
                                     },
                                 )
+                                }
                             }
                         },
                     ) {
@@ -1621,7 +1526,13 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                 MainViewModel.Screen.Dashboard -> {
                                     DashboardScreen(
                                         viewModel = viewModel,
+                                        syncController = syncController,
                                         isDrawerOpen = drawerState.isOpen,
+                                        cloudSyncConfigured = prefsManager.syncPreferences.backend != null,
+                                        onCloudSync = {
+                                            openCloudSync = true
+                                            viewModel.navigateTo(MainViewModel.Screen.Settings)
+                                        },
                                         onSelectFolder = {
                                             launchOpenDocumentTree()
                                         },
@@ -1674,11 +1585,6 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                                 blockDrawerOpenBriefly()
                                                 openDrawingPadAfterEditorOpen = true
                                                 viewModel.createNote(source = "dashboard_fab_drawing")
-                                            }
-                                        },
-                                        onOpenPrivacy = {
-                                            if (!isDrawerContentBlocked()) {
-                                                showPrivacy = true
                                             }
                                         },
                                         onOpenDrawer = { openDrawerIfAllowed() },
@@ -1744,7 +1650,7 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                 }
                                 MainViewModel.Screen.Tasks -> {
                                     com.kangle.kardleaf.ui.TaskListScreen(
-                                        noteRepository = repository,
+                                        noteRepository = viewModel.repository,
                                         onOpenDrawer = { openDrawerIfAllowed() },
                                         onOpenSettings = { viewModel.navigateTo(MainViewModel.Screen.Settings) },
                                         onOpenNotePath = { notePath ->
@@ -1772,7 +1678,18 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                 }
                                 MainViewModel.Screen.Settings -> {
                                 com.kangle.kardleaf.ui.KardLeafSettingsScreen(
-                                    onBack = { viewModel.navigateTo(MainViewModel.Screen.Dashboard) },
+                                    onManagePrivacy = { locks.manage() },
+                                    onManageEncryption = viewModel::manageMarkorPasswords,
+                                    startWithCloudSync = openCloudSync,
+                                    onVaultsImported = {
+                                        vaultRegistryRevision++
+                                        if (registeredVaults.isEmpty()) openImportedVault = true
+                                    },
+                                    onBack = {
+                                        lifecycleScope.launch { saveDeviceSettings() }
+                                        openCloudSync = false
+                                        viewModel.navigateTo(MainViewModel.Screen.Dashboard)
+                                    },
                                     vaults = registeredVaults,
                                     currentVault = activeVault,
                                     onAddVault = { launchOpenDocumentTree() },
@@ -1794,9 +1711,11 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                         viewModel.reloadCustomSettings()
                                     },
                                     onRestartNeeded = { themeRevision += 1 },
-                                    onExportUserData = { exportUserDataBackup() },
-                                    onImportUserData = {
-                                        launchOpenJsonDocument(REQUEST_IMPORT_USER_DATA)
+                                    onExportVault = ::exportVaultBackup,
+                                    onImportVault = { uri ->
+                                        val known = prefsManager.getVaults().find { it.uri == uri.toString() }
+                                        prefsManager.activateVault(uri.toString(), known?.displayName ?: resolveVaultDisplayName(uri))
+                                        restartForVaultSwitch()
                                     },
                                     onSelectImageFolder = { onPicked -> launchImageFolderPicker(onPicked) },
                                     onSelectBackupDir = { onPicked -> launchBackupFolderPicker(onPicked) },
@@ -1805,24 +1724,7 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                     onLoadHistoryNoteSummaries = { viewModel.getHistoryNoteSummaries() },
                                     onOpenRecordNote = { noteKey -> openRecordNoteWithSelectedKernel(noteKey) },
                                     onCleanupHistory = { viewModel.cleanupOldHistoryVersions() },
-                                    s3SyncManager = s3SyncManager,
-                                    onWebDavVaultChanged = { changedPaths ->
-                                        viewModel.onExternalVaultChanged(
-                                            forceContentReloadFallback = changedPaths.isEmpty(),
-                                            changedPaths = changedPaths,
-                                            reason = NoteRefreshReason.WEBDAV_REFRESH,
-                                        )
-                                    },
-                                    onSetPrivacyPassword = { currentPassword, newPassword ->
-                                        if (currentPassword == null) {
-                                            runCatching { repository.initializePrivacyVault(newPassword) }
-                                        } else {
-                                            viewModel.changePrivacyVaultPassword(currentPassword, newPassword)
-                                        }
-                                    },
-                                    onRemovePrivacyPassword = { password ->
-                                        viewModel.removePrivacyVaultPassword(password)
-                                    },
+                                    syncController = syncController,
                                     labels = labels,
                                 )
                             }
@@ -1865,7 +1767,10 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                     EditorScreen(
                                         viewModel = viewModel,
                                         onBack = { startEditorExitAnimation() },
-                                        onLeavingEditorStart = { markEditorCloseStart("editor_back") },
+                                        onLeavingEditorStart = {
+                                            editorBackTrace = it
+                                            markEditorCloseStart("editor_back")
+                                        },
                                         editorOpenSession = editorOpenSession,
                                         onEditorFrameCommitted = { sessionId ->
                                             if (editorOpenSession?.sessionId == sessionId) {
@@ -1880,32 +1785,16 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
                                 }
                             }
 
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = showPrivacy,
-                                enter = kardLeafSharedAxisYIn(
-                                    initialOffsetY = { height -> height / 24 },
-                                    durationMillis = KardLeafMotion.ContainerDurationMillis,
-                                ),
-                                exit = kardLeafSharedAxisYOut(
-                                    targetOffsetY = { height -> height / 24 },
-                                    durationMillis = KardLeafMotion.ContainerDurationMillis,
-                                ),
-                                label = "PrivacyScreenTransition",
-                            ) {
-                                com.kangle.kardleaf.ui.PrivacyScreen(
-                                    viewModel = viewModel,
-                                    onBack = { showPrivacy = false },
-                                    onExport = { exportPrivacyBackup() },
-                                    onImport = { launchOpenJsonDocument(REQUEST_IMPORT_PRIVACY) },
-                                    onPickImage = { onPicked -> launchEditorImagePicker(onPicked) },
-                                )
-                            }
+                            SyncSnackbar(modifier = Modifier.align(Alignment.BottomCenter))
+                            VaultExportDialog(exportProgress) { exportJob?.cancel() }
                         }
                     }
                     }
                 }
                 }
-            }
+                }
+
+        }
         }
         window.decorView.post {
             onBackPressedDispatcher.addCallback(
@@ -1929,151 +1818,6 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
             STARTUP_PERF_TRACE_TAG,
             "activity setContent returned elapsed=${SystemClock.elapsedRealtime() - startupStartMs}ms",
         )
-    }
-
-    private fun startWebDavRealtimeSyncLoop() {
-        if (webDavRealtimeSyncJob?.isActive == true) return
-        webDavRealtimeSyncJob = lifecycleScope.launch {
-            val syncManager = WebDavCloudSyncManager(applicationContext, prefsManager)
-            var lastHeartbeatLogMs = 0L
-            var consecutiveFailureCount = 0
-            var nextRetryAtMs = 0L
-
-            fun resetRealtimeBackoff() {
-                consecutiveFailureCount = 0
-                nextRetryAtMs = 0L
-            }
-
-            fun recordRealtimeFailure(action: String, error: Throwable) {
-                consecutiveFailureCount = (consecutiveFailureCount + 1).coerceAtMost(6)
-                val retryDelayMs = (
-                    prefsManager.getWebDavRealtimePollIntervalMs().coerceAtLeast(2_000L) *
-                        (1L shl (consecutiveFailureCount - 1).coerceAtMost(5))
-                ).coerceAtMost(60_000L)
-                nextRetryAtMs = System.currentTimeMillis() + retryDelayMs
-                val readableError = WebDavCloudSyncManager.readableError(error, "${action}失败")
-                prefsManager.appendWebDavSyncLog("$readableError；${retryDelayMs / 1000} 秒后重试")
-                KardLeafLog.w(WEBDAV_REALTIME_SYNC_TAG, "$action failed: ${error.message}", error)
-            }
-
-            while (true) {
-                val pollIntervalMs = prefsManager.getWebDavRealtimePollIntervalMs()
-                delay(pollIntervalMs)
-                if (!prefsManager.isWebDavRealtimeSyncEnabled() || prefsManager.getRootUri()?.let { prefsManager.s3Preferences.load(it).realtime } == true) {
-                    continue
-                }
-
-                if (System.currentTimeMillis() < nextRetryAtMs) {
-                    continue
-                }
-
-                val dirtyMs = prefsManager.getWebDavRealtimeLocalDirtyMs()
-                if (dirtyMs > 0L) {
-                    if (System.currentTimeMillis() - dirtyMs < WEBDAV_REALTIME_UPLOAD_DELAY_MS) {
-                        continue
-                    }
-                    runCatching { syncManager.upload() }
-                        .onSuccess { message ->
-                            prefsManager.clearWebDavRealtimeLocalDirtyIfUnchanged(dirtyMs)
-                            resetRealtimeBackoff()
-                            prefsManager.appendWebDavSyncLog("自动上传成功：$message")
-                            KardLeafLog.d(WEBDAV_REALTIME_SYNC_TAG, "auto upload success message=$message")
-                        }
-                        .onFailure { error ->
-                            recordRealtimeFailure("自动上传", error)
-                        }
-                    continue
-                }
-
-                runCatching { syncManager.readRealtimeRemoteState() }
-                    .onSuccess { state ->
-                        val marker = state?.marker.orEmpty()
-                        if (marker.isBlank()) {
-                            resetRealtimeBackoff()
-                            return@onSuccess
-                        }
-                        val knownMarker = prefsManager.getWebDavRealtimeKnownRemoteMarker()
-                        val ownUploadMarker = prefsManager.getWebDavRealtimeLastUploadRemoteMarker()
-                        val nowMs = System.currentTimeMillis()
-                        when {
-                            marker == knownMarker -> {
-                                resetRealtimeBackoff()
-                                if (nowMs - lastHeartbeatLogMs >= WEBDAV_REALTIME_HEARTBEAT_LOG_INTERVAL_MS) {
-                                    prefsManager.appendWebDavSyncLog("自动检查正常：远端无变化，间隔 ${prefsManager.getWebDavRealtimePollIntervalMs() / 1000} 秒")
-                                    lastHeartbeatLogMs = nowMs
-                                }
-                            }
-                            marker == ownUploadMarker -> {
-                                resetRealtimeBackoff()
-                                prefsManager.saveWebDavRealtimeKnownRemoteMarker(marker)
-                                lastHeartbeatLogMs = nowMs
-                            }
-                            else -> {
-                                prefsManager.appendWebDavSyncLog("检测到远端变化：开始下载")
-                                val result = runCatching { syncManager.downloadRealtimeChangesOnly() }
-                                    .onFailure { error -> recordRealtimeFailure("自动下载", error) }
-                                    .getOrNull() ?: return@onSuccess
-                                resetRealtimeBackoff()
-                                prefsManager.appendWebDavSyncLog(
-                                    if (result.skippedConflictCount > 0) {
-                                        "自动下载发现冲突待处理：${result.message}"
-                                    } else {
-                                        "自动下载成功：${result.message}"
-                                    },
-                                )
-                                KardLeafLog.d(WEBDAV_REALTIME_SYNC_TAG, "auto download success message=${result.message} changed=${result.changedPaths.size}")
-                                lastHeartbeatLogMs = nowMs
-                                if (result.changedPaths.isNotEmpty()) {
-                                    viewModel.onExternalVaultChanged(
-                                        forceContentReloadFallback = false,
-                                        changedPaths = result.changedPaths,
-                                        reason = NoteRefreshReason.WEBDAV_REFRESH,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    .onFailure { error ->
-                        recordRealtimeFailure("远端检查", error)
-                    }
-            }
-        }
-    }
-
-    private fun stopWebDavRealtimeSyncLoop() {
-        webDavRealtimeSyncJob?.cancel()
-        webDavRealtimeSyncJob = null
-    }
-
-    private fun startS3RealtimeSyncLoop() {
-        if (s3RealtimeSyncJob?.isActive == true) return
-        s3RealtimeSyncJob = lifecycleScope.launch {
-            var failures = 0
-            var lastRoot: String? = null
-            var nextCheck = 0L
-            var lastAttemptDirty = 0L
-            while (true) {
-                val root = prefsManager.getRootUri()
-                if (root != lastRoot) { lastRoot = root; failures = 0; nextCheck = 0L; lastAttemptDirty = 0L }
-                val settings = root?.let { prefsManager.s3Preferences.load(it) }
-                val dirty = root?.let { prefsManager.s3Preferences.dirtyMs(it) } ?: 0L
-                val localDue = failures == 0 && dirty > lastAttemptDirty && System.currentTimeMillis() - dirty >= 2_000L
-                if (isRootFolderReady && root != null && settings?.realtime == true && (SystemClock.elapsedRealtime() >= nextCheck || localDue)) {
-                    lastAttemptDirty = dirty
-                    try {
-                        s3SyncManager.sync(automatic = true)
-                        failures = 0
-                        nextCheck = SystemClock.elapsedRealtime() + settings.pollSeconds * 1000L
-                    } catch (error: kotlinx.coroutines.CancellationException) { throw error }
-                    catch (error: Exception) {
-                        failures = (failures + 1).coerceAtMost(6)
-                        nextCheck = SystemClock.elapsedRealtime() + (settings.pollSeconds * 1000L * (1L shl failures)).coerceAtMost(300_000L)
-                        prefsManager.s3Preferences.log(root, com.kangle.kardleaf.data.sync.S3CloudSyncManager.readableError(error))
-                    }
-                }
-                delay(2_000L)
-            }
-        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -2107,7 +1851,7 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
         prefsManager.markUpdateCheckAttemptToday()
         appUpdateCheckJob = lifecycleScope.launch {
             when (val result = AppUpdateChecker.checkLatestRelease(prefsManager)) {
-                is AppUpdateCheckResult.UpdateAvailable -> showAppUpdateDialog(result.release)
+                is AppUpdateCheckResult.UpdateAvailable -> showAppUpdateDialog(result.releases)
                 is AppUpdateCheckResult.UpToDate ->
                     KardLeafLog.d("KardLeafUpdate", "automatic check up-to-date latest=${result.latestTag}")
                 is AppUpdateCheckResult.Failed ->
@@ -2116,17 +1860,17 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
         }
     }
 
-    private fun showAppUpdateDialog(release: AppReleaseInfo) {
+    private fun showAppUpdateDialog(releases: List<AppReleaseInfo>) {
         if (isFinishing || isDestroyed) return
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             lifecycleScope.launch {
                 lifecycle.whenResumed {
-                    showAppUpdateDialog(release)
+                    showAppUpdateDialog(releases)
                 }
             }
             return
         }
-        automaticUpdateReleaseRequest.value = release
+        automaticUpdateReleaseRequest.value = releases
     }
 
     private fun maybeShowDevBuildToast() {
@@ -2153,12 +1897,28 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
         if (hasFocus) maybeShowDevBuildToast()
     }
 
+    private val folderScreenOff = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) viewModel.folderLocks.lock()
+        }
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) viewModel.folderLocks.background()
+        super.onStop()
+    }
+
     override fun onResume() {
         val resumeStartMs = SystemClock.elapsedRealtime()
         KardLeafLog.d(STARTUP_PERF_TRACE_TAG, "activity onResume start firstResume=${!hasCompletedFirstResume}")
         super.onResume()
-        startWebDavRealtimeSyncLoop()
-        startS3RealtimeSyncLoop()
+        viewModel.folderLocks.foreground()
+        if (cloudSyncJob?.isActive != true) cloudSyncJob = lifecycleScope.launch {
+            syncController.foreground {
+                isRootFolderReady && !viewModel.isLoading.value && !viewModel.isImportingLibrary.value &&
+                    viewModel.currentScreen.value != MainViewModel.Screen.Tasks
+            }
+        }
         maybeCheckForAppUpdate()
         val persistedRootUri = getPersistedRootUriWithPermission()
         persistedRootUri?.let { uri ->
@@ -2184,9 +1944,8 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
     }
 
     override fun onPause() {
-        s3RealtimeSyncJob?.cancel()
-        s3RealtimeSyncJob = null
-        stopWebDavRealtimeSyncLoop()
+        cloudSyncJob?.cancel()
+        cloudSyncJob = null
         NoteListWidgetProvider.refreshAllWidgets(applicationContext)
         TaskListWidgetProvider.refreshAllWidgets(applicationContext)
         DailyNoteWidgetProvider.refreshAllWidgets(applicationContext)
@@ -2194,8 +1953,8 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
     }
 
     override fun onDestroy() {
-        s3RealtimeSyncJob?.cancel()
-        stopWebDavRealtimeSyncLoop()
+        unregisterReceiver(folderScreenOff)
+        cloudSyncJob?.cancel()
         vaultChangeObserver?.stop()
         vaultChangeObserver = null
         super.onDestroy()
@@ -2267,29 +2026,46 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
         }
     }
 
-    private fun exportUserDataBackup() {
-        viewModel.exportUserDataBackup(
-            onSuccess = { json ->
-                pendingUserDataExport = json
-                launchCreateJsonDocument("KardLeaf-user-data.json", REQUEST_EXPORT_USER_DATA)
-            },
-            onError = { error ->
-                showToast(error)
-            },
-        )
+    private fun exportVaultBackup() {
+        val root = prefsManager.getRootUri()?.takeIf { it.isNotBlank() } ?: return showToast("请先打开笔记库")
+        launchBackupFolderPicker { target ->
+            fun export() {
+                exportJob = lifecycleScope.launch {
+                    exportProgress.value = VaultExportProgress()
+                    try {
+                        repository.saveVaultSettings(root, target) { exportProgress.value = it }
+                        showToast("已导出笔记库文件夹")
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        showToast(when (e.message) {
+                            "请选择笔记库以外的文件夹", "请先解锁隐私仓库", "请等待笔记库准备完成",
+                            "请先完成分类加解密" -> e.message.orEmpty()
+                            else -> "备份未完成，请检查目录权限和可用空间"
+                        })
+                    } finally {
+                        exportProgress.value = null
+                        exportJob = null
+                    }
+                }
+            }
+            if (viewModel.folderLocks.needsSetup()) export() else viewModel.folderLocks.unlock { export() }
+        }
     }
 
-    private fun exportPrivacyBackup() {
-        viewModel.exportPrivacyNotes(
-            onSuccess = { json ->
-                pendingPrivacyExport = json
-                launchCreateJsonDocument("KardLeaf-privacy.json", REQUEST_EXPORT_PRIVACY)
-            },
-            onError = { error -> showToast(error) },
-        )
+    private suspend fun saveDeviceSettings() {
+        val root = prefsManager.getRootUri() ?: return
+        try {
+            repository.saveVaultSettings(root)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            KardLeafLog.w("MainActivity", "Device settings snapshot unavailable")
+        }
     }
 
     private fun maybeRunAutoBackup() {
+        val root = prefsManager.getRootUri() ?: return
         val intervalDays = prefsManager.getAutoBackupIntervalDays()
         if (intervalDays <= 0) return
         val dirUri = prefsManager.getAutoBackupDirUri() ?: return
@@ -2298,18 +2074,15 @@ ${folder.children.joinToString(separator = "\n") { "- $it" }}
         if (now - prefsManager.getAutoBackupLastMs() < intervalMs) return
         lifecycleScope.launch {
             try {
-                val json = repository.exportUserDataBackup()
-                val dir = runCatching {
-                    androidx.documentfile.provider.DocumentFile.fromTreeUri(this@MainActivity, Uri.parse(dirUri))
-                }.getOrNull()
-                if (dir == null || !dir.canWrite()) return@launch
-                val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.getDefault())
-                    .format(java.util.Date(now))
-                val file = dir.createFile("application/json", "KardLeaf-backup-$ts.json") ?: return@launch
-                contentResolver.openOutputStream(file.uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                if (prefsManager.folderPinHash() != null) repository.foldersUnlocked.first { it }
+                if (prefsManager.getAutoBackupIntervalDays() != intervalDays ||
+                    prefsManager.getAutoBackupDirUri() != dirUri || prefsManager.getRootUri() != root) return@launch
+                repository.saveVaultSettings(root, Uri.parse(dirUri))
                 prefsManager.saveAutoBackupLastMs(now)
-            } catch (e: Exception) {
-                KardLeafLog.e("MainActivity", "Auto backup failed", e)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                showToast("自动备份未完成，请检查目录权限和可用空间")
             }
         }
     }

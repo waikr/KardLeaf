@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.animation.animateColorAsState
@@ -144,7 +145,7 @@ fun NoteCard(
             .copy(color = contentColor)
     val folderTag = remember(note.folder, rootFolderName, showFolderTag) {
         if (showFolderTag) {
-            note.folder
+            FolderLock.displayPath(note.folder)
                 .replace("\\", "/")
                 .trim()
                 .takeIf { it.isNotBlank() }
@@ -351,7 +352,7 @@ fun NoteCard(
                             modifier = Modifier.padding(bottom = 4.dp),
                         )
                         Text(
-                            text = note.folder.replace("\\", "/").ifBlank { "根目录" },
+                            text = FolderLock.displayPath(note.folder.replace("\\", "/")).ifBlank { "根目录" },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -582,6 +583,7 @@ private fun plainCardPreview(
 fun PermissionRequestState(
     onCreateSampleVault: () -> Unit,
     onSelectFolder: () -> Unit,
+    onCloudSync: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -609,5 +611,6 @@ fun PermissionRequestState(
         ) {
             Text("导入笔记库")
         }
+        OutlinedButton(onClick = onCloudSync, modifier = Modifier.padding(top = 10.dp)) { Text("从云端导入") }
     }
 }

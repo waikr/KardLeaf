@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.data.task
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import android.content.Context
 import android.os.SystemClock
 import com.kangle.kardleaf.data.database.AppDatabase
@@ -100,10 +101,17 @@ class TaskMarkdownStore(
         }
 
     suspend fun synchronize(): TaskMarkdownSyncResult =
+        synchronize(::findManagedNote)
+
+    // The sync owner has already scanned the vault. Ordinary observer reads are still paused.
+    internal suspend fun synchronizeAfterSync(): TaskMarkdownSyncResult =
+        synchronize(noteRepository::readTaskNoteAfterSync)
+
+    private suspend fun synchronize(readNote: suspend (String) -> Note?): TaskMarkdownSyncResult =
         writeMutex.withLock {
             val operationId = nextOperationId()
             val startedAt = SystemClock.elapsedRealtime()
-            val result = synchronizeLocked()
+            val result = synchronizeLocked(readNote = readNote)
             KardLeafLog.i(
                 LOG_TAG,
                 "sync finished op=$operationId success=${result.success} path=${currentManagedNotePath()} " +
@@ -127,10 +135,11 @@ class TaskMarkdownStore(
 
     private suspend fun synchronizeLocked(
         groupsForRecovery: List<TaskGroupEntity>? = null,
+        readNote: suspend (String) -> Note? = { findManagedNote(it) },
     ): SynchronizeResult {
         val managedPath = currentManagedNotePath()
-        if (!migrateLegacyManagedNoteIfNeeded()) return SynchronizeResult(false, null)
-        var current = findManagedNote(managedPath)
+        if (!migrateLegacyManagedNoteIfNeeded(readNote)) return SynchronizeResult(false, null)
+        var current = readNote(managedPath)
         val tasks = taskDao.getAllTasksSnapshot()
         var groups = groupsForRecovery ?: taskDao.getAllGroupsSnapshot()
         if (groupsForRecovery != null) {
@@ -188,7 +197,7 @@ class TaskMarkdownStore(
                 KardLeafLog.w(LOG_TAG, "sync assign ids save failed path=$managedPath")
                 return SynchronizeResult(false, current)
             }
-            current = findManagedNote(managedPath) ?: return SynchronizeResult(false, null)
+            current = readNote(managedPath) ?: return SynchronizeResult(false, null)
             parsed =
                 parseMarkdownTasks(
                     listOf(MarkdownTaskSource(managedPath, MANAGED_NOTE_TITLE, contentWithIds)),
@@ -1026,9 +1035,11 @@ class TaskMarkdownStore(
         return null
     }
 
-    private suspend fun migrateLegacyManagedNoteIfNeeded(): Boolean {
+    private suspend fun migrateLegacyManagedNoteIfNeeded(
+        readNote: suspend (String) -> Note? = { findManagedNote(it) },
+    ): Boolean {
         val currentPath = currentManagedNotePath()
-        if (findManagedNote(currentPath) != null) return true
+        if (readNote(currentPath) != null) return true
         if (currentPath != MANAGED_NOTE_PATH) return true
         val legacyPaths =
             listOf(
@@ -1036,7 +1047,7 @@ class TaskMarkdownStore(
                 "${PrefsManager.LEGACY_TASK_FOLDER_NAME}/$MANAGED_NOTE_TITLE.md",
             ).filterNotNull().distinct().filterNot { it == MANAGED_NOTE_PATH }
         val legacy =
-            legacyPaths.firstNotNullOfOrNull { path -> findManagedNote(path) }
+            legacyPaths.firstNotNullOfOrNull { path -> readNote(path) }
                 ?: return true
         if (!legacy.content.contains(MANAGED_MARKER)) {
             KardLeafLog.e(LOG_TAG, "legacy task file is not managed path=${legacy.file.path}")
@@ -1064,6 +1075,7 @@ class TaskMarkdownStore(
     suspend fun moveManagedNoteToFolder(targetFolder: String): Boolean =
         writeMutex.withLock {
             val normalizedFolder = targetFolder.trim().replace('\\', '/').trim('/')
+            if (FolderLock.contains(normalizedFolder)) return@withLock false
             if (normalizedFolder.isNotBlank() && normalizedFolder.split('/').any { it.isBlank() || it == "." || it == ".." }) return@withLock false
             if (normalizedFolder.any { it == ':' || it == '*' || it == '?' || it == '"' || it == '<' || it == '>' || it == '|' }) return@withLock false
             val oldPath = currentManagedNotePath()
@@ -1150,7 +1162,7 @@ class TaskMarkdownStore(
 
         // ponytail: One process-wide lock is enough while there is only one managed task file.
         private val writeMutex = Mutex()
-        internal suspend fun withS3FileAccess(block: suspend () -> Unit) = writeMutex.withLock { block() }
+        internal suspend fun withSyncFileAccess(block: suspend () -> Unit) = writeMutex.withLock { block() }
         private val repositoryMutex = Mutex()
 
         @Volatile

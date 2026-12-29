@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.data.database
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -21,6 +22,9 @@ interface NoteRemarkDao {
     @Query("SELECT * FROM note_remarks ORDER BY updatedAtMs DESC, id DESC")
     suspend fun getAllRemarks(): List<NoteRemarkEntity>
 
+    @Query("SELECT DISTINCT noteId FROM note_remarks WHERE noteId IN (:keys)")
+    suspend fun getRemarkNoteIds(keys: List<String>): List<String>
+
     @Query(
         """
         SELECT COALESCE(MAX(n.filePath), r.noteId) AS noteId,
@@ -38,13 +42,13 @@ interface NoteRemarkDao {
             ) AS contentPreview,
             COUNT(DISTINCT r.id) AS recordCount,
             MAX(r.updatedAtMs) AS updatedAtMs
-        FROM note_remarks r
+        FROM (SELECT * FROM note_remarks WHERE ${FolderLock.VISIBLE_RECORD_SQL}) r
         LEFT JOIN notes n ON n.filePath = r.noteId OR n.recordId = r.noteId
         GROUP BY r.noteId
         ORDER BY MAX(r.updatedAtMs) DESC, r.noteId ASC
         """,
     )
-    suspend fun getRemarkNoteSummaries(): List<NoteRecordSummary>
+    suspend fun getRemarkNoteSummaries(includePrivate: Boolean = false): List<NoteRecordSummary>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(remark: NoteRemarkEntity): Long

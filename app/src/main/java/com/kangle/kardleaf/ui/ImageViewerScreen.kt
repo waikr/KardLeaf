@@ -118,7 +118,7 @@ internal fun ImageViewerScreen(
                             style = MaterialTheme.typography.bodyLarge,
                             modifier = Modifier.padding(24.dp).testTag("image_viewer_error"),
                         )
-                    resource?.bitmap != null -> ZoomableImage(resource)
+                    resource?.bitmap != null -> ZoomableImage(resource.bitmap, resource.reference)
                     else ->
                         Text(
                             text = resource?.errorMessage ?: "找不到图片",
@@ -133,11 +133,10 @@ internal fun ImageViewerScreen(
 }
 
 @Composable
-private fun ZoomableImage(resource: RoomNoteRepository.ImageViewerResource) {
-    val bitmap = resource.bitmap ?: return
-    var viewportSize by remember(resource.reference) { mutableStateOf(IntSize.Zero) }
-    var scale by remember(resource.reference) { mutableFloatStateOf(1f) }
-    var offset by remember(resource.reference) { mutableStateOf(Offset.Zero) }
+internal fun ZoomableImage(bitmap: android.graphics.Bitmap, key: Any = bitmap) {
+    var viewportSize by remember(key) { mutableStateOf(IntSize.Zero) }
+    var scale by remember(key) { mutableFloatStateOf(1f) }
+    var offset by remember(key) { mutableStateOf(Offset.Zero) }
 
     fun fittedSize(): Pair<Float, Float> {
         if (viewportSize.width <= 0 || viewportSize.height <= 0) return 0f to 0f
@@ -169,7 +168,7 @@ private fun ZoomableImage(resource: RoomNoteRepository.ImageViewerResource) {
                 .fillMaxSize()
                 .testTag("image_viewer_canvas")
                 .onSizeChanged { viewportSize = it }
-                .pointerInput(resource.reference, viewportSize) {
+                .pointerInput(key, viewportSize) {
                     detectTransformGestures { centroid, pan, zoom, _ ->
                         val oldScale = scale
                         val newScale = (oldScale * zoom).coerceIn(1f, ImageViewerMaxScale)
@@ -180,7 +179,7 @@ private fun ZoomableImage(resource: RoomNoteRepository.ImageViewerResource) {
                         offset = clampOffset(candidate, newScale)
                     }
                 }
-                .pointerInput(resource.reference, viewportSize) {
+                .pointerInput(key, viewportSize) {
                     detectTapGestures(
                         onDoubleTap = { tap ->
                             if (scale > 1.01f) {

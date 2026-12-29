@@ -24,14 +24,14 @@ internal class NoteHistoryStore(
             histories.map { it.toNoteHistory(FULL_CONTENT_CHAR_LIMIT) }
         }
 
-    fun searchPreview(query: String): Flow<List<NoteHistory>> {
+    fun searchPreview(query: String, includePrivate: Boolean = false): Flow<List<NoteHistory>> {
         val safeQuery = query.trim()
         KardLeafLog.d(SEARCH_TRACE_TAG, "history request ${SearchQueryUtils.describeForLog(query)}")
         if (safeQuery.isBlank()) {
             KardLeafLog.d(SEARCH_TRACE_TAG, "history skip reason=blankQuery ${SearchQueryUtils.describeForLog(query)}")
             return flowOf(emptyList())
         }
-        return dao.searchHistoryPreview(SearchQueryUtils.escapeLikePattern(safeQuery), SEARCH_RESULT_LIMIT).map { histories ->
+        return dao.searchHistoryPreview(SearchQueryUtils.escapeLikePattern(safeQuery), SEARCH_RESULT_LIMIT, includePrivate).map { histories ->
             val previewLimited = histories.count { it.content.length >= PREVIEW_CHAR_LIMIT }
             KardLeafLog.d(
                 SEARCH_TRACE_TAG,
@@ -52,9 +52,9 @@ internal class NoteHistoryStore(
         }
     }
 
-    suspend fun cleanupOldVersions() = withContext(Dispatchers.IO) {
+    suspend fun cleanupOldVersions(include: (String) -> Boolean) = withContext(Dispatchers.IO) {
         val keep = prefs.getHistoryVersionLimit()
-        dao.getAllHistoryNoteIds().forEach { dao.pruneOldVersions(it, keep) }
+        dao.getAllHistoryNoteIds().filter(include).forEach { dao.pruneOldVersions(it, keep) }
     }
 
     private fun NoteHistoryEntity.toNoteHistory() = NoteHistory(

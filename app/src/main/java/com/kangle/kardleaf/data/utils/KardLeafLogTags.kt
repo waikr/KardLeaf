@@ -7,6 +7,7 @@ package com.kangle.kardleaf.data.utils
 object KardLeafLogTags {
     const val STARTUP_PERF = "KardLeafStartupPerf"
     const val USER_PERF = "KardLeafUserPerf"
+    const val BACK_PERF = "KardLeafBackPerf"
     const val DASHBOARD_SCROLL = "KardLeafDashboardScroll"
     const val GESTURE_TRACE = "KardLeafGestureTrace"
     const val FOLDER_NAVIGATION = "KardLeafFolderNavigation"

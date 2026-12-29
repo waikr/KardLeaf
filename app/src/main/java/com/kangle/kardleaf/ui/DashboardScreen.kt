@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import com.kangle.kardleaf.data.utils.KardLeafLog
 import com.kangle.kardleaf.data.utils.KardLeafLogTags
 import android.graphics.Bitmap
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.mandatorySystemGestures
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -61,6 +63,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material3.AlertDialog
@@ -121,6 +124,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import com.kangle.kardleaf.R
+import com.kangle.kardleaf.localizedText
 import com.kangle.kardleaf.data.model.Note
 import com.kangle.kardleaf.data.repository.PrefsManager
 import com.kangle.kardleaf.ui.editor.host.PreviewWebView
@@ -195,8 +199,11 @@ private fun KardLeafUndoSnackbar(snackbarData: SnackbarData) {
 @Composable
 fun DashboardScreen(
     viewModel: MainViewModel,
+    syncController: com.kangle.kardleaf.data.sync.SyncController,
     isDrawerOpen: Boolean,
     onSelectFolder: () -> Unit,
+    cloudSyncConfigured: Boolean,
+    onCloudSync: () -> Unit,
     onCreateSampleVault: () -> Unit,
     onNoteClick: (Note) -> Unit,
     onSearchNoteClick: (Note, String, SearchMatch?) -> Unit = { note, query, match -> viewModel.openNoteAtSearchMatch(note, query, renderedMatch = match) },
@@ -205,7 +212,6 @@ fun DashboardScreen(
     onOpenCategoryDrawer: () -> Unit = {},
     onCreateQuickNoteClick: () -> Unit = {},
     onCreateDrawingClick: () -> Unit = {},
-    onOpenPrivacy: () -> Unit = {},
     edgeDrawerWidthPx: Float = 0f,
     rootFolderName: String = "",
     pauseBackgroundWork: Boolean = false,
@@ -216,13 +222,23 @@ fun DashboardScreen(
     onBackFromTemporaryFilter: (MainViewModel.NoteFilter) -> Boolean = { false },
     appStartupStartRealtimeMs: Long = 0L,
 ) {
-    val notes by viewModel.notes.collectAsState()
-    val uiItems by viewModel.uiItems.collectAsState()
+    val locks = viewModel.folderLocks
+    val unlocked by locks.unlocked.collectAsState()
+    // Room invalidation can follow a relock by a frame. Never render the previous session's replay.
+    val rawNotes by viewModel.notes.collectAsState()
+    val rawItems by viewModel.uiItems.collectAsState()
+    val notes = remember(rawNotes, unlocked) {
+        if (unlocked) rawNotes else rawNotes.filterNot { FolderLock.contains(it.folder) }
+    }
+    val uiItems = remember(rawItems, unlocked) {
+        if (unlocked) rawItems else rawItems.filterNot { it is DashboardUiItem.NoteItem && FolderLock.contains(it.note.folder) }
+    }
     val allNotes by viewModel.allNotes.collectAsState(initial = emptyList())
     val labels by viewModel.labels.collectAsState()
     val isPermissionNeeded by viewModel.isPermissionNeeded.collectAsState()
     val currentFilterState = viewModel.currentFilter.collectAsState()
     val currentFilter = currentFilterState.value
+    val isPrivatePage = currentFilter is MainViewModel.NoteFilter.Label && FolderLock.inPrivateFolder(currentFilter.name)
     val viewMode by viewModel.viewMode.collectAsState()
     val sortOrder by viewModel.sortOrder.collectAsState()
     val sortDirection by viewModel.sortDirection.collectAsState()
@@ -307,6 +323,7 @@ fun DashboardScreen(
     }
 
     fun showUndoSnackbar(message: String) {
+        val undo = viewModel.pendingNoteUndo ?: return
         coroutineScope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             val result = snackbarHostState.showSnackbar(
@@ -316,7 +333,7 @@ fun DashboardScreen(
                 duration = SnackbarDuration.Short,
             )
             if (result == SnackbarResult.ActionPerformed) {
-                viewModel.undoLastNoteAction()
+                viewModel.undoLastNoteAction(undo)
             }
         }
     }
@@ -390,7 +407,6 @@ fun DashboardScreen(
     var showSearchCategoryStrip by remember { mutableStateOf(false) }
     var showPullRefreshCircle by remember { mutableStateOf(false) }
     var showManualRefreshProgress by remember { mutableStateOf(false) }
-    var manualRefreshLoadingSeen by remember { mutableStateOf(false) }
     var showFolderNavigationPanel by remember { mutableStateOf(false) }
     var folderNavigationShowTags by remember { mutableStateOf(false) }
     var folderNavigationEditMode by remember { mutableStateOf(false) }
@@ -471,6 +487,20 @@ fun DashboardScreen(
         }
     }
 
+
+    if (!isEditorOpen && viewModel.hasFailedExitSave) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(localizedText("笔记保存失败", "Could not save note")) },
+            text = { Text(localizedText("修改暂存在内存中，退出应用后可能丢失。请重试保存。", "Your edits are in memory and may be lost if you close the app. Please retry.")) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.resolveFailedExitSave(retry = true) }) { Text(localizedText("重试保存", "Retry")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.resolveFailedExitSave(retry = false) }) { Text(localizedText("放弃修改", "Discard edits")) }
+            },
+        )
+    }
 
     shareBlockedMessage?.let { message ->
         AlertDialog(
@@ -596,9 +626,9 @@ fun DashboardScreen(
         )
     }
 
-    if (showCreateFolderLocationDialog) {
+    if (showCreateFolderLocationDialog && !isPrivatePage) {
         val currentFolder = (currentFilter as? MainViewModel.NoteFilter.Label)?.name.orEmpty().normalizeDashboardFolderPath()
-        val parentFolder = currentFolder.substringBeforeLast("/", "").normalizeDashboardFolderPath()
+        val parentFolder = navigationParentFolderPath(currentFolder).normalizeDashboardFolderPath()
         AlertDialog(
             onDismissRequest = { showCreateFolderLocationDialog = false },
             title = { Text("新建文件夹位置") },
@@ -607,7 +637,7 @@ fun DashboardScreen(
                     DashboardFolderLocationRow(
                         icon = Icons.Outlined.CreateNewFolder,
                         title = "放在当前文件夹里",
-                        subtitle = currentFolder.ifBlank { "根目录" },
+                        subtitle = FolderLock.displayPath(currentFolder).ifBlank { "根目录" },
                         onClick = {
                             createFolderParentPath = currentFolder
                             showCreateFolderLocationDialog = false
@@ -617,7 +647,7 @@ fun DashboardScreen(
                     DashboardFolderLocationRow(
                         icon = Icons.Outlined.CreateNewFolder,
                         title = "放在上一级文件夹里",
-                        subtitle = parentFolder.ifBlank { "根目录" },
+                        subtitle = FolderLock.displayPath(parentFolder).ifBlank { "根目录" },
                         onClick = {
                             createFolderParentPath = parentFolder
                             showCreateFolderLocationDialog = false
@@ -635,7 +665,7 @@ fun DashboardScreen(
         )
     }
 
-    if (showCreateSubfolderDialog) {
+    if (showCreateSubfolderDialog && !isPrivatePage) {
         CreateLabelDialog(
             onDismiss = {
                 showCreateSubfolderDialog = false
@@ -649,8 +679,10 @@ fun DashboardScreen(
                         .filter { it.isNotBlank() }
                         .joinToString("/")
                 if (childPath.isNotBlank()) {
-                    viewModel.createLabel(childPath)
-                    viewModel.setFilter(MainViewModel.NoteFilter.Label(childPath))
+                    viewModel.createLabel(childPath) { created ->
+                        if (created) viewModel.setFilter(MainViewModel.NoteFilter.Label(childPath))
+                        else context.showToast("无法创建分类，请检查名称、解锁状态和存储权限")
+                    }
                 }
                 showCreateSubfolderDialog = false
                 createFolderParentPath = null
@@ -683,7 +715,7 @@ fun DashboardScreen(
         AlertDialog(
             onDismissRequest = { labelToDelete = null },
             title = { Text(stringResource(R.string.delete_label_title)) },
-            text = { Text(stringResource(R.string.delete_label_message, labelToDelete!!)) },
+            text = { Text(stringResource(R.string.delete_label_message, FolderLock.displayPath(labelToDelete!!))) },
             confirmButton = {
                 TextButton(onClick = {
                     val name = labelToDelete!!
@@ -982,7 +1014,6 @@ fun DashboardScreen(
                 viewModel.navigateTo(MainViewModel.Screen.Dashboard)
                 viewModel.setFilter(MainViewModel.NoteFilter.Trash)
             }
-            PrefsManager.HomeBottomToolbarItemId.PRIVACY -> onOpenPrivacy()
             PrefsManager.HomeBottomToolbarItemId.SETTINGS -> viewModel.navigateTo(MainViewModel.Screen.Settings)
         }
     }
@@ -994,6 +1025,20 @@ fun DashboardScreen(
             } else if (isInSelectionMode) {
                 SelectionTopAppBar(
                     selectionCount = selectedNotes.size,
+                    onImportPrivate = if (allSelectedActive && selectedNotesList.none { FolderLock.inPrivateFolder(it.folder) }) {
+                        {
+                            locks.unlock {
+                                viewModel.moveSelectedNotes(FolderLock.PRIVATE_FOLDER) { moved, skipped ->
+                                    showThemedSnackbar(when {
+                                        moved == 0 -> "未能导入隐私仓库"
+                                        skipped > 0 -> "已导入 $moved 篇，$skipped 篇未导入"
+                                        else -> "已导入隐私仓库 $moved 篇"
+                                    })
+                                }
+                            }
+                        }
+                    } else null,
+                    onConvertNote = { viewModel.markorRequest.value = it },
                     currentFilter = currentFilter,
                     allSelectedArchived = allSelectedArchived,
                     allSelectedActive = allSelectedActive,
@@ -1024,12 +1069,17 @@ fun DashboardScreen(
                     },
                     onRestore = { viewModel.restoreSelectedNotes() },
                     onMove = { targetLabel ->
-                        viewModel.moveSelectedNotes(targetLabel, selectedNotesList)
-                        showUndoSnackbar("已移动")
+                        viewModel.moveSelectedNotes(targetLabel) { moved, skipped ->
+                            when {
+                                moved == 0 -> showThemedSnackbar("没有笔记被移动")
+                                skipped > 0 -> showUndoSnackbar("已移动 $moved 篇，$skipped 篇未移动")
+                                else -> showUndoSnackbar("已移动")
+                            }
+                        }
                     },
                     onPin = { viewModel.togglePinSelectedNotes() },
                     onFavorite = { viewModel.toggleFavoriteSelectedNotes() },
-                    availableLabels = labels,
+                    availableLabels = remember(labels, unlocked) { labels.filter { FolderLock.canAccess(it, unlocked) } },
                     selectionToolbarItemOrder = selectionToolbarItemOrder,
                     selectionToolbarMoreItems = selectionToolbarMoreItems,
                     selectionToolbarHiddenItems = selectionToolbarHiddenItems,
@@ -1060,11 +1110,6 @@ fun DashboardScreen(
                     },
                     onShare = {
                         shareNotesPending = selectedNotesList
-                    },
-                    onMoveToPrivacy = {
-                        viewModel.moveSelectedNotesToPrivacy { count ->
-                            showThemedSnackbar(if (count > 0) "已移动到隐私库" else "移动到隐私库失败")
-                        }
                     },
                     onMerge = { options ->
                         viewModel.mergeSelectedNotes(selectedNotesList, options) { result ->
@@ -1175,7 +1220,7 @@ fun DashboardScreen(
                                 FolderNavigationToolbarActions(
                                     editMode = folderNavigationEditMode,
                                     showTags = folderNavigationShowTags,
-                                    onCreateFolder = { folderNavigationCreateFolderRequest++ },
+                                    onCreateFolder = if (isPrivatePage) null else ({ folderNavigationCreateFolderRequest++ }),
                                     onEditToggle = {
                                         val enteringEditMode = !folderNavigationEditMode
                                         folderNavigationEditMode = enteringEditMode
@@ -1190,6 +1235,12 @@ fun DashboardScreen(
                                     },
                                 )
                             } else {
+                                if (cloudSyncConfigured) {
+                                    IconButton(onClick = onCloudSync) {
+                                        Icon(Icons.Outlined.Cloud, contentDescription = "云同步",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
                                 IconButton(onClick = {
                                     if (showSearch) {
                                         closeSearch()
@@ -1271,6 +1322,7 @@ fun DashboardScreen(
                         SearchFilterToolbar(
                             viewModel = viewModel,
                             showCategoryStrip = showSearchCategoryStrip,
+                            onSearchScopeChanged = ::showThemedSnackbar,
                             onCategoryStripToggle = {
                                 if (showSearchCategoryStrip || searchOptions.folder != null) {
                                     if (searchOptions.folder != null) {
@@ -1289,7 +1341,7 @@ fun DashboardScreen(
         snackbarHost = {
             SnackbarHost(
                 hostState = snackbarHostState,
-                modifier = Modifier.padding(bottom = 80.dp),
+                modifier = Modifier.imePadding().padding(bottom = 80.dp),
             ) { snackbarData ->
                 KardLeafUndoSnackbar(snackbarData = snackbarData)
             }
@@ -1333,15 +1385,17 @@ fun DashboardScreen(
                                     onCreateDrawingClick()
                                 },
                             )
-                            HomeFabIconButton(
-                                icon = Icons.Outlined.CreateNewFolder,
-                                contentDescription = "新建文件夹",
-                                onSwipeDown = { showQuickCreateActions = false },
-                                onClick = {
-                                    showQuickCreateActions = false
-                                    openCreateFolderDialog()
-                                },
-                            )
+                            if (!isPrivatePage) {
+                                HomeFabIconButton(
+                                    icon = Icons.Outlined.CreateNewFolder,
+                                    contentDescription = "新建文件夹",
+                                    onSwipeDown = { showQuickCreateActions = false },
+                                    onClick = {
+                                        showQuickCreateActions = false
+                                        openCreateFolderDialog()
+                                    },
+                                )
+                            }
                         }
                     }
                     Surface(
@@ -1555,6 +1609,7 @@ fun DashboardScreen(
             val shouldShowCategoryStrip =
                 !isPermissionNeeded &&
                     labels.isNotEmpty() &&
+                    !isPrivatePage &&
                     if (showSearch) {
                         showSearchCategoryStrip
                     } else {
@@ -1685,6 +1740,7 @@ fun DashboardScreen(
                     PermissionRequestState(
                         onCreateSampleVault = onCreateSampleVault,
                         onSelectFolder = onSelectFolder,
+                        onCloudSync = onCloudSync,
                         modifier = Modifier.align(Alignment.Center),
                     )
                 } else {
@@ -1693,7 +1749,6 @@ fun DashboardScreen(
                         if (customSortDragRefreshBlocked) {
                             showPullRefreshCircle = false
                             showManualRefreshProgress = false
-                            manualRefreshLoadingSeen = false
                             pullRefreshState.endRefresh()
                         }
                     }
@@ -1703,11 +1758,17 @@ fun DashboardScreen(
                                 pullRefreshState.endRefresh()
                             } else {
                                 showManualRefreshProgress = true
-                                manualRefreshLoadingSeen = false
-                                viewModel.refreshNotes(
-                                    reason = NoteRefreshReason.USER_PULL_REFRESH,
-                                    forceTop = true,
-                                )
+                                try {
+                                    viewModel.refreshNotes(
+                                        reason = NoteRefreshReason.USER_PULL_REFRESH,
+                                        forceTop = true,
+                                        syncController = syncController,
+                                        onFailed = ::showThemedSnackbar,
+                                    ).join()
+                                } finally {
+                                    showManualRefreshProgress = false
+                                    pullRefreshState.endRefresh()
+                                }
                             }
                         }
                     }
@@ -1719,16 +1780,6 @@ fun DashboardScreen(
                             Modifier.nestedScroll(pullRefreshState.nestedScrollConnection)
                         }
 
-                    LaunchedEffect(isLoading, showManualRefreshProgress, manualRefreshLoadingSeen) {
-                        if (showManualRefreshProgress && isLoading) {
-                            manualRefreshLoadingSeen = true
-                        }
-                        if (showManualRefreshProgress && manualRefreshLoadingSeen && !isLoading) {
-                            showManualRefreshProgress = false
-                            manualRefreshLoadingSeen = false
-                            pullRefreshState.endRefresh()
-                        }
-                    }
 
                     Box(
                         modifier =
@@ -2075,6 +2126,10 @@ fun DashboardScreen(
                                         Box(modifier = Modifier.fillMaxSize())
                                         return@HorizontalPager
                                     }
+                                if (!FolderLock.canAccess(pagePath, unlocked)) {
+                                    LockedFolderPlaceholder(locks)
+                                    return@HorizontalPager
+                                }
                                 val isRootPage = pagePath.isEmpty()
                                 if (isRootPage) {
                                     val shouldSkipRootOffscreen =
@@ -2294,6 +2349,8 @@ fun DashboardScreen(
                                 }
                             }
                             }
+                        } else if (!FolderLock.canAccess(if (showSearch) searchOptions.folder.orEmpty() else currentFolderPath, unlocked)) {
+                            LockedFolderPlaceholder(locks)
                         } else {
                             val currentFolderCustomSortDragEnabled = remember(
                                 currentFilter,
@@ -2442,6 +2499,7 @@ fun DashboardScreen(
         if (showFolderNavigationPanel) {
             Box(Modifier.fillMaxSize().padding(bottom = paddingValues.calculateBottomPadding())) {
             FolderNavigationPanel(
+                unlocked = unlocked,
                 labels = labels,
                 notes = allNotes,
                 currentFilter = currentFilter,

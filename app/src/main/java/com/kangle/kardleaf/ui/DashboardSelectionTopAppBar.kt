@@ -1,5 +1,6 @@
 ﻿package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import com.kangle.kardleaf.data.utils.KardLeafLog
 import android.os.SystemClock
 import android.widget.Toast
@@ -123,7 +124,6 @@ private fun selectionToolbarActionLabel(item: PrefsManager.SelectionToolbarItemI
         PrefsManager.SelectionToolbarItemId.ARCHIVE -> "归档"
         PrefsManager.SelectionToolbarItemId.PROPERTIES -> "属性"
         PrefsManager.SelectionToolbarItemId.SHARE -> "分享"
-        PrefsManager.SelectionToolbarItemId.PRIVACY -> "保护"
         PrefsManager.SelectionToolbarItemId.DELETE -> "删除"
     }
 
@@ -138,7 +138,6 @@ private fun selectionToolbarActionIcon(item: PrefsManager.SelectionToolbarItemId
         PrefsManager.SelectionToolbarItemId.ARCHIVE -> Icons.Outlined.Inventory2
         PrefsManager.SelectionToolbarItemId.PROPERTIES -> Icons.Outlined.Info
         PrefsManager.SelectionToolbarItemId.SHARE -> Icons.Outlined.Share
-        PrefsManager.SelectionToolbarItemId.PRIVACY -> Icons.Outlined.Shield
         PrefsManager.SelectionToolbarItemId.DELETE -> Icons.Outlined.DeleteOutline
     }
 
@@ -167,7 +166,7 @@ private fun buildMoveDestinationTreeItems(labels: List<String>): List<MoveDestin
     return paths.map { path ->
         MoveDestinationTreeItem(
             path = path,
-            title = path.substringAfterLast('/'),
+            title = FolderLock.displayName(path),
             depth = path.count { it == '/' },
         )
     }
@@ -226,7 +225,7 @@ internal fun MoveNotesBottomSheet(
         if (path == ROOT_DESTINATION_PATH) {
             rootFolderTitle
         } else {
-            destinationItemByPath[path]?.title ?: path.substringAfterLast('/').ifBlank { path }
+            destinationItemByPath[path]?.title ?: FolderLock.displayName(path).ifBlank { path }
         }
 
     fun addFavoritePath(path: String) {
@@ -600,8 +599,10 @@ internal fun MergeNotesBottomSheet(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun SelectionTopAppBar(
+internal fun SelectionTopAppBar(
     selectionCount: Int,
+    onImportPrivate: (() -> Unit)?,
+    onConvertNote: (MarkorRequest) -> Unit,
     currentFilter: MainViewModel.NoteFilter,
     allSelectedArchived: Boolean,
     allSelectedActive: Boolean,
@@ -624,7 +625,6 @@ fun SelectionTopAppBar(
     onShowProperties: (Note) -> Unit = {},
     onDuplicate: () -> Unit = {},
     onShare: () -> Unit = {},
-    onMoveToPrivacy: () -> Unit = {},
     onMerge: (MergeNotesOptions) -> Unit = {},
 ) {
     var showMoveMenu by remember { mutableStateOf(false) }
@@ -808,7 +808,6 @@ fun SelectionTopAppBar(
                     PrefsManager.SelectionToolbarItemId.ARCHIVE -> !isTrash && allSelectedActive
                     PrefsManager.SelectionToolbarItemId.PROPERTIES -> selectedNoteForProperties != null
                     PrefsManager.SelectionToolbarItemId.SHARE -> true
-                    PrefsManager.SelectionToolbarItemId.PRIVACY -> !isTrash && allSelectedActive
                     PrefsManager.SelectionToolbarItemId.DELETE -> true
                 }
 
@@ -841,7 +840,6 @@ fun SelectionTopAppBar(
                     PrefsManager.SelectionToolbarItemId.ARCHIVE -> onArchive()
                     PrefsManager.SelectionToolbarItemId.PROPERTIES -> selectedNoteForProperties?.let(onShowProperties)
                     PrefsManager.SelectionToolbarItemId.SHARE -> onShare()
-                    PrefsManager.SelectionToolbarItemId.PRIVACY -> onMoveToPrivacy()
                     PrefsManager.SelectionToolbarItemId.DELETE -> showDeleteDialog = true
                 }
             }
@@ -886,7 +884,10 @@ fun SelectionTopAppBar(
                 MoveActionAnchor(showIcon = false)
             }
 
-            if (moreItems.isNotEmpty()) {
+            val conversion = if (selectionCount == 1 && allSelectedActive && !isTrash && !isArchive) {
+                selectedNoteForProperties?.let { noteConversion(it.id) }
+            } else null
+            if (moreItems.isNotEmpty() || conversion != null || onImportPrivate != null) {
                 Box {
                     IconButton(onClick = {
                         val now = SystemClock.uptimeMillis()
@@ -922,6 +923,26 @@ fun SelectionTopAppBar(
                             dismissOnClickOutside = true,
                         ),
                     ) {
+                        if (onImportPrivate != null) {
+                            DropdownMenuItem(
+                                text = { Text("导入到隐私仓库") },
+                                leadingIcon = { Icon(Icons.Outlined.VpnKey, null) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    onImportPrivate()
+                                },
+                            )
+                        }
+                        if (conversion != null) {
+                            DropdownMenuItem(
+                                text = { Text(conversion.action.label + "笔记") },
+                                leadingIcon = { Icon(Icons.Outlined.VpnKey, null) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    onConvertNote(conversion)
+                                },
+                            )
+                        }
                         moreItems.forEach { item ->
                             DropdownMenuItem(
                                 text = { Text(selectionToolbarActionLabel(item)) },

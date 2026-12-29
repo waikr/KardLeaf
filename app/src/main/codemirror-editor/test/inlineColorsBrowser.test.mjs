@@ -233,6 +233,7 @@ test('font size palette writes and renders the requested em size', async () => {
   const page = await open('大字小字');
   try {
     await select(page, 0, 2);
+    await page.evaluate(() => window.KardLeafEditor.setTypography(20, {}));
     await click(page, 'fontSize');
     assert.equal(await page.locator('[data-command-id="fontSize:default"]').count(), 1);
     await click(page, 'fontSize:1.5em');
@@ -248,9 +249,10 @@ test('custom color picker applies the selected color and the format back arrow r
   const page = await open('甲乙');
   try {
     await select(page, 0, 2);
-    assert.equal(await page.locator('[data-command-id="color"] .selection-toolbar-icon').evaluate(icon => getComputedStyle(icon).width), '28px');
     assert.equal(await page.locator('[data-command-id="copy"] .selection-toolbar-icon').evaluate(icon => getComputedStyle(icon).width), '20px');
     assert.equal(await page.locator('[data-command-id="next"] svg').getAttribute('viewBox'), '30 32 66 64');
+    await page.locator('[data-command-id="next"]').click();
+    assert.equal(await page.locator('[data-command-id="color"] .selection-toolbar-icon').evaluate(icon => getComputedStyle(icon).width), '28px');
     await click(page, 'color');
     await page.waitForTimeout(70);
     assert.equal(await page.locator('[data-command-id="back"] svg').getAttribute('viewBox'), '30 32 66 64');

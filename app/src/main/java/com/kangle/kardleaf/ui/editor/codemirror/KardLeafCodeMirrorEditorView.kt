@@ -1,5 +1,7 @@
 package com.kangle.kardleaf.ui.editor.codemirror
 
+import com.kangle.kardleaf.ui.editor.typography.ResolvedTypography
+import com.kangle.kardleaf.ui.editor.typography.EditorFonts
 import com.kangle.kardleaf.R
 import com.kangle.kardleaf.data.utils.KardLeafLog
 import com.kangle.kardleaf.data.model.Note
@@ -456,6 +458,32 @@ class CodeMirrorWebViewScrollController {
         )
     }
 
+    // The plain-text sample can wrap into more than five visual lines.
+    internal fun measurePreviewHeight(onResult: (Float) -> Unit) {
+        val view = webView ?: return
+        if (view.isCodeMirrorReleased()) return
+        view.evaluateJavascript(
+            """
+            (() => {
+                let remaining = 5;
+                for (const line of document.querySelectorAll('#editorRoot .cm-line')) {
+                    const css = getComputedStyle(line);
+                    const step = parseFloat(css.lineHeight);
+                    const rect = line.getBoundingClientRect();
+                    const rows = Math.round((rect.height - parseFloat(css.paddingBottom)) / step);
+                    if (rows >= remaining) return rect.top + remaining * step;
+                    remaining -= rows;
+                }
+                return null;
+            })()
+            """.trimIndent(),
+        ) { result ->
+            if (view === webView && !view.isCodeMirrorReleased()) {
+                result?.toFloatOrNull()?.takeIf { it > 0f }?.let(onResult)
+            }
+        }
+    }
+
     internal fun getViewportAnchor(onResult: (EditorViewportAnchor?) -> Unit) {
         val view = webView
         if (view == null || view.isCodeMirrorReleased()) {
@@ -851,11 +879,7 @@ internal fun KardLeafCodeMirrorEditor(
     textColor: Color,
     hintColor: Color,
     titleTextSize: TextUnit,
-    contentTextSize: TextUnit,
-    contentLineHeightMultiplier: Float = 1.55f,
-    contentLetterSpacingSp: Float = 0f,
-    contentParagraphSpacingDp: Float = 8f,
-    contentFontFamily: String = "system",
+    typography: ResolvedTypography,
     isDark: Boolean,
     showTitle: Boolean,
     livePreviewEnabled: Boolean = false,
@@ -880,6 +904,8 @@ internal fun KardLeafCodeMirrorEditor(
     imeAnimationTargetBottomPx: Int = 0,
     modifier: Modifier = Modifier,
 ) {
+    val selectedFont = remember { AtomicReference<String>() }
+    selectedFont.set(typography.config.family)
     val webViewRef = remember { AtomicReference<WebView?>(null) }
     val appContext = LocalContext.current.applicationContext
     val imeViewportInset = with(LocalDensity.current) { imeAnimationTargetBottomPx.toDp() }
@@ -969,17 +995,10 @@ internal fun KardLeafCodeMirrorEditor(
             .put("titleHint", titleHint)
             .put("titleVisible", showTitle)
             .put("titleFontSize", titleTextSize.value)
-            .put("fontSize", contentTextSize.value)
+            .put("fontSize", typography.cssSize)
             .put("darkMode", isDark)
             .put("themeColors", codeMirrorThemeColors)
-            .put(
-                "typography",
-                JSONObject()
-                    .put("lineHeight", contentLineHeightMultiplier)
-                    .put("letterSpacing", contentLetterSpacingSp)
-                    .put("paragraphSpacing", contentParagraphSpacingDp)
-                    .put("fontFamily", contentFontFamily),
-            )
+            .put("typography", typography.webStyle())
         expectedContentToken = contentToken
         lastPushedContentLength = content.length
         lastSubmittedContent = content
@@ -994,8 +1013,8 @@ internal fun KardLeafCodeMirrorEditor(
             "bootstrap prepared key=$documentKey contentLen=${content.length} " +
                 "titleLen=${controller.getCachedSnapshot().title.length} titleVisible=$showTitle " +
                 "titleFontSize=${titleTextSize.value} " +
-                "fontFamily=$contentFontFamily fontSize=${contentTextSize.value} " +
-                "lineHeight=$contentLineHeightMultiplier letterSpacing=$contentLetterSpacingSp " +
+                "fontFamily=${typography.familyKind} fontSize=${typography.cssSize} " +
+                "lineHeight=${typography.config.height} letterSpacing=${typography.cssLetter} " +
                 "selection=${selection.start}:${selection.end} livePreview=$livePreviewEnabled " +
                 "sideChanges=$hasEditorSideChanges openingCache=$latestOpeningCacheVisible",
         )
@@ -1214,15 +1233,10 @@ internal fun KardLeafCodeMirrorEditor(
         imageResolveImmediate = false
     }
 
-    LaunchedEffect(pageReady, contentTextSize, contentLineHeightMultiplier, contentLetterSpacingSp, contentParagraphSpacingDp, contentFontFamily) {
+    LaunchedEffect(pageReady, typography) {
         if (!pageReady) return@LaunchedEffect
-        val typography = JSONObject()
-            .put("lineHeight", contentLineHeightMultiplier)
-            .put("letterSpacing", contentLetterSpacingSp)
-            .put("paragraphSpacing", contentParagraphSpacingDp)
-            .put("fontFamily", contentFontFamily)
         webViewRef.get()?.evaluateJavascript(
-            "window.KardLeafEditor.setTypography(${contentTextSize.value}, $typography)",
+            "window.KardLeafEditor.setTypography(${typography.cssSize}, ${typography.webStyle()})",
             null,
         )
     }
@@ -1255,11 +1269,7 @@ internal fun KardLeafCodeMirrorEditor(
             webViewRef.get()?.pushDocumentToCodeMirror(
                 content = initialContent,
                 selection = selection,
-                contentTextSize = contentTextSize,
-                contentLineHeightMultiplier = contentLineHeightMultiplier,
-                contentLetterSpacingSp = contentLetterSpacingSp,
-                contentParagraphSpacingDp = contentParagraphSpacingDp,
-                contentFontFamily = contentFontFamily,
+                typography = typography,
                 isDark = isDark,
                 livePreviewEnabled = livePreviewEnabled,
                 reason = if (contentApplyRetryCount > 0) "compose retry" else "compose update",
@@ -1822,7 +1832,7 @@ internal fun KardLeafCodeMirrorEditor(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(start = 16.dp, end = 16.dp, top = 6.dp),
+            .padding(top = 6.dp),
     ) {
         Box(
             modifier = Modifier
@@ -1855,7 +1865,7 @@ internal fun KardLeafCodeMirrorEditor(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 8.dp),
+                                .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
                         )
                     }
                     if (initialRenderError) {
@@ -1972,6 +1982,9 @@ internal fun KardLeafCodeMirrorEditor(
                     webChromeClient = object : WebChromeClient() {
                         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                             val message = consoleMessage?.message().orEmpty()
+                            if (isDebuggable && message.startsWith("KLTypography ") &&
+                                android.util.Log.isLoggable("KLTypography", android.util.Log.DEBUG)
+                            ) android.util.Log.d("KLTypography", message.take(2000))
                             if (message.contains("KardLeafCM6Image")) {
                                 KardLeafLog.d(
                                     CODEMIRROR_IMAGE_TRACE_TAG,
@@ -2027,6 +2040,11 @@ internal fun KardLeafCodeMirrorEditor(
                         }
                     }
                     webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
+                            EditorFonts.response(appContext, request.url.toString(), selectedFont.get())
+                                ?: super.shouldInterceptRequest(view, request)
+
+
                         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                             if (request?.isForMainFrame == false) return true
                             val uri = request?.url ?: return false
@@ -3031,11 +3049,7 @@ private fun WebView.pushCodeMirrorImageDataUris(
 private fun WebView.pushDocumentToCodeMirror(
     content: String,
     selection: TextRange,
-    contentTextSize: TextUnit,
-    contentLineHeightMultiplier: Float,
-    contentLetterSpacingSp: Float,
-    contentParagraphSpacingDp: Float,
-    contentFontFamily: String,
+    typography: ResolvedTypography,
     isDark: Boolean,
     livePreviewEnabled: Boolean,
     reason: String,
@@ -3047,8 +3061,7 @@ private fun WebView.pushDocumentToCodeMirror(
     if (isCodeMirrorReleased()) return
     val start = selection.start.coerceIn(0, content.length)
     val end = selection.end.coerceIn(0, content.length)
-    val fontSize = contentTextSize.value
-    val fontFamily = JSONObject.quote(contentFontFamily)
+    val fontSize = typography.cssSize
     val livePreviewFlag = if (livePreviewEnabled) "true" else "false"
     val darkFlag = if (isDark) "true" else "false"
     val buildStart = SystemClock.elapsedRealtime()
@@ -3064,7 +3077,7 @@ private fun WebView.pushDocumentToCodeMirror(
             "if (content == null) return 'missing-payload'; " +
             "window.KardLeafEditor.setLivePreviewEnabled($livePreviewFlag); " +
             "window.KardLeafEditor.setDocument(content, $start, $end, $fontSize, $darkFlag, " +
-            "{lineHeight:$contentLineHeightMultiplier,letterSpacing:$contentLetterSpacingSp,paragraphSpacing:$contentParagraphSpacingDp,fontFamily:$fontFamily}, $quotedToken); " +
+            "${typography.webStyle()}, $quotedToken); " +
             "return 'ok'; " +
             "})();"
     val buildElapsed = SystemClock.elapsedRealtime() - buildStart

@@ -39,11 +39,12 @@ class KardLeafCustomFeaturesTest {
                 KardLeafCustomFeatures.ToolbarItem.REDO,
                 KardLeafCustomFeatures.ToolbarItem.IMAGE,
                 KardLeafCustomFeatures.ToolbarItem.SYMBOLS,
+                KardLeafCustomFeatures.ToolbarItem.TEMPLATE,
                 KardLeafCustomFeatures.ToolbarItem.HEADING,
                 KardLeafCustomFeatures.ToolbarItem.BOLD,
                 KardLeafCustomFeatures.ToolbarItem.PREVIEW,
             ),
-            KardLeafCustomFeatures.DefaultToolbarOrder.take(7),
+            KardLeafCustomFeatures.DefaultToolbarOrder.take(8),
         )
         assertEquals(emptyList<KardLeafCustomFeatures.QuickTextItem>(), KardLeafCustomFeatures.DefaultQuickTexts)
     }

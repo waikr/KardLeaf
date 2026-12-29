@@ -12,6 +12,8 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 data class EditorOpenSession(
     val sessionId: Long,
@@ -50,6 +52,42 @@ data class EditorOpenSession(
                 coldOrWarm = coldOrWarm,
             )
         }
+    }
+}
+
+/** One back action, carried across the save coroutine. Buffer timings to avoid logging inside file operations. */
+class EditorBackTrace private constructor(private val start: Long) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<EditorBackTrace> {
+        fun start(source: String, at: Long = SystemClock.elapsedRealtime()): EditorBackTrace? {
+            if (!KardLeafLog.isEnabled(KardLeafLogTags.BACK_PERF)) return null
+            KardLeafLog.d(KardLeafLogTags.BACK_PERF, "id=$at start source=$source")
+            return EditorBackTrace(at)
+        }
+    }
+
+    private var last = start
+    private val steps = StringBuilder()
+    private var longest = -1L
+    private var slowest = ""
+
+    // The save and the exit animation can overlap. Share the start time, never the step buffer.
+    fun forkForSave() = EditorBackTrace(start).also { it.last = last }
+
+    fun mark(step: String) {
+        val now = SystemClock.elapsedRealtime()
+        val ms = now - last
+        last = now
+        steps.append(" $step=${ms}ms")
+        if (ms > longest) {
+            longest = ms
+            slowest = step
+        }
+    }
+
+    fun report(stage: String) {
+        mark(stage)
+        KardLeafLog.d(KardLeafLogTags.BACK_PERF, "id=$start stage=$stage total=${last - start}ms slowest=$slowest(${longest}ms)$steps")
+        steps.clear()
     }
 }
 
@@ -212,7 +250,7 @@ object KardLeafLog {
 
     private fun isTagEnabled(tag: String): Boolean = when {
         BuildConfig.KARDLEAF_DEV_VARIANT -> true
-        tag.contains("UserPerf") || tag.contains("StartupPerf") || tag.contains("LargeNoteOpen") -> PERFORMANCE_LOGS_ENABLED
+        tag == KardLeafLogTags.BACK_PERF || tag.contains("UserPerf") || tag.contains("StartupPerf") || tag.contains("LargeNoteOpen") -> PERFORMANCE_LOGS_ENABLED
         tag.contains("CM6ImeTrace") -> CODEMIRROR_IME_LOGS_ENABLED
         tag.contains("CM6TableTrace") || tag.contains("PreviewTableTrace") -> CODEMIRROR_TABLE_LOGS_ENABLED
         tag.contains("CM6") || tag.contains("CodeMirror") -> CODEMIRROR_LOGS_ENABLED

@@ -76,6 +76,11 @@ test('preview attachment MIME dispatch, actual playback, pause, errors and Markd
     assert.equal(await spans.nth(0).evaluate(element => element.style.color), 'rgb(229, 57, 53)');
     assert.match(await spans.nth(1).textContent(), /多行大字/);
     assert.equal(await spans.nth(1).evaluate(element => element.style.fontSize), '1.5em');
+    await page.evaluate(() => window.updateContent('- [ ] 未完成\n- [x] 已完成', false, 3));
+    assert.equal(await page.locator('.task-list-item-checkbox').count(), 2);
+    assert.equal(await page.locator('.task-list-item-checkbox').nth(0).isChecked(), false);
+    assert.equal(await page.locator('.task-list-item-checkbox').nth(1).isChecked(), true);
+    assert.doesNotMatch(await page.locator('#content').innerText(), /<input/);
     await page.evaluate(() => window.updateContent('[网上视频](https://example.invalid/movie.mp4#t=10,20)\n\n[危险](javascript:alert(1))', false, 3));
     assert.equal(await page.locator('video source').getAttribute('src'), 'https://example.invalid/movie.mp4#t=10,20');
     assert.equal(await page.locator('a[href^="javascript:"]').count(), 0);

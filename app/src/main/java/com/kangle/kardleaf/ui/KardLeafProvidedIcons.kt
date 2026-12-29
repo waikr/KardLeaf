@@ -120,3 +120,24 @@ internal val settingsLongPressToolbarIcon: ImageVector = buildIcon("KardLeafSett
             "C11.7,20.9 10.1,20.1 9.2,18.5L7.8,16.1A1.2,1.2 0 0 1 9.8,14.8L10.2,15.4",
     )
 }
+
+internal val templateToolbarIcon: ImageVector = buildIcon("KardLeafTemplate") {
+    strokePath("M4.5,3.5H13L17,7.5V17.5H4.5Z", 1.75f)
+    strokePath("M13,3.5V7.5H17", 1.75f)
+    strokePath("M7.5,10H13.5", 1.75f)
+    strokePath("M7.5,13H11.5", 1.75f)
+    strokePath("M12,16.5H19.5", 1.75f)
+    strokePath("M16.5,13.5L19.5,16.5L16.5,19.5", 1.75f)
+}
+
+internal val searchMatchTitleIcon: ImageVector = buildIcon("KardLeafSearchMatchTitle") {
+    strokePath("M7,5V19", 1.8f)
+    strokePath("M17,5V19", 1.8f)
+    strokePath("M7,12H17", 1.8f)
+}
+
+internal val searchMatchBodyIcon: ImageVector = buildIcon("KardLeafSearchMatchBody") {
+    strokePath("M5,7H19", 1.8f)
+    strokePath("M5,12H16", 1.8f)
+    strokePath("M5,17H18", 1.8f)
+}

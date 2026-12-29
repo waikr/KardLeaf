@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui.viewmodel
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import com.kangle.kardleaf.data.model.Note
 import com.kangle.kardleaf.data.repository.PrefsManager
 import com.kangle.kardleaf.data.utils.KardLeafLog
@@ -27,7 +28,8 @@ internal class DashboardViewModel(private val prefs: PrefsManager) {
     fun isHiddenFolderPath(folder: String, hiddenFolders: Set<String>): Boolean {
         val normalized = normalizePath(folder)
         if (normalized.isBlank()) return false
-        if (normalized.split('/').any { it.startsWith('.') }) return true
+        if (FolderLock.inPrivateFolder(normalized)) return false
+        if (normalized.split('/').any { it.startsWith('.') && !FolderLock.isMarker(it) }) return true
         return hiddenFolders.any { normalized == it || normalized.startsWith("$it/") }
     }
 

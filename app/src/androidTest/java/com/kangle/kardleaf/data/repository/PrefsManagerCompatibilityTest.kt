@@ -88,7 +88,6 @@ class PrefsManagerCompatibilityTest {
             PrefsManager.EditorTopToolbarItemId.REMARKS,
             PrefsManager.EditorTopToolbarItemId.HISTORY,
             PrefsManager.EditorTopToolbarItemId.MINDMAP,
-            PrefsManager.EditorTopToolbarItemId.PRIVACY,
             PrefsManager.EditorTopToolbarItemId.ARCHIVE,
             PrefsManager.EditorTopToolbarItemId.DELETE,
             PrefsManager.EditorTopToolbarItemId.MORE,
@@ -97,7 +96,6 @@ class PrefsManagerCompatibilityTest {
         val oldMoreItems = setOf(
             PrefsManager.EditorTopToolbarItemId.HISTORY,
             PrefsManager.EditorTopToolbarItemId.MINDMAP,
-            PrefsManager.EditorTopToolbarItemId.PRIVACY,
             PrefsManager.EditorTopToolbarItemId.ARCHIVE,
             PrefsManager.EditorTopToolbarItemId.DELETE,
         )

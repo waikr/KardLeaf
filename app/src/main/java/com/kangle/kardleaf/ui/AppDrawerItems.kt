@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Label
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
@@ -90,6 +91,7 @@ internal fun ThemedDrawerItem(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
     iconTint: Color? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val prefsManager = remember(context) { PrefsManager(context) }
@@ -103,7 +105,7 @@ internal fun ThemedDrawerItem(
     val interactionPressed by interactionSource.collectIsPressedAsState()
     val isPressed = interactionPressed || longPressActive
     val pressedBackgroundColor = fileTreePressedBackgroundColor()
-    if (!isModern && (onLongClick != null || content != null)) {
+    if (!isModern && (onLongClick != null || content != null || trailingIcon != null)) {
         Row(
             modifier = modifier
                 .fillMaxWidth()
@@ -125,7 +127,7 @@ internal fun ThemedDrawerItem(
                         onLongClick = onLongClick,
                     ),
                 )
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(start = 16.dp, end = if (trailingIcon == null) 16.dp else 0.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             icon?.let {
@@ -136,7 +138,15 @@ internal fun ThemedDrawerItem(
                     modifier = Modifier.padding(end = 12.dp),
                 )
             }
-            if (content != null) content() else Text(label, color = MaterialTheme.colorScheme.onSurface)
+            when {
+                content != null -> content()
+                trailingIcon != null -> Text(
+                    label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                else -> Text(label, color = MaterialTheme.colorScheme.onSurface)
+            }
+            trailingIcon?.invoke()
         }
         return
     }
@@ -242,7 +252,10 @@ internal fun ThemedDrawerItem(
                     onLongClick = onLongClick,
                 ),
             )
-            .padding(horizontal = itemHorizontalPadding, vertical = effectiveItemVerticalPadding),
+            .padding(
+                start = itemHorizontalPadding, end = if (trailingIcon == null) itemHorizontalPadding else 8.dp,
+                top = effectiveItemVerticalPadding, bottom = effectiveItemVerticalPadding,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -296,12 +309,14 @@ internal fun ThemedDrawerItem(
         } else {
             Text(
                 text = label,
+                modifier = if (trailingIcon != null) Modifier.weight(1f) else Modifier,
                 style = if (drawerStyle == PrefsManager.DrawerStyle.MINIMAL_TEXT) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleSmall,
                 color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        trailingIcon?.invoke()
     }
 }
 
@@ -328,7 +343,6 @@ internal fun DrawerEntry(
     onCreateDrawing: () -> Unit,
     onShowOnboarding: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenPrivacy: () -> Unit,
 ) {
     val context = LocalContext.current
     val prefsManager = remember { PrefsManager(context) }
@@ -361,6 +375,15 @@ internal fun DrawerEntry(
             selected = false,
             onClick = onCreateDrawing,
         )
+        PrefsManager.DrawerItemId.PRIVACY -> {
+            val filter = MainViewModel.NoteFilter.Label(FolderLock.PRIVATE_FOLDER)
+            ThemedDrawerItem(
+                label = label,
+                icon = Icons.Outlined.Lock,
+                selected = currentScreen is MainViewModel.Screen.Dashboard && currentFilter == filter,
+                onClick = { onDashboardFilterSelect(filter) },
+            )
+        }
         PrefsManager.DrawerItemId.FAVORITES -> ThemedDrawerItem(
             label = label,
             icon = Icons.Outlined.StarBorder,
@@ -418,12 +441,6 @@ internal fun DrawerEntry(
             onClick = { onDashboardFilterSelect(MainViewModel.NoteFilter.Trash) },
             iconTint = Color(0xFFEF4444),
         )
-        PrefsManager.DrawerItemId.PRIVACY -> ThemedDrawerItem(
-            label = label,
-            icon = Icons.Outlined.Shield,
-            selected = false,
-            onClick = { onOpenPrivacy() },
-        )
         PrefsManager.DrawerItemId.ONBOARDING -> ThemedDrawerItem(
             label = label,
             icon = Icons.AutoMirrored.Outlined.MenuBook,
@@ -445,6 +462,7 @@ internal fun defaultDrawerItemLabel(itemId: PrefsManager.DrawerItemId): String =
         PrefsManager.DrawerItemId.RECENT -> "最近修改"
         PrefsManager.DrawerItemId.TASKS -> "任务"
         PrefsManager.DrawerItemId.NEW_DRAWING -> "新建绘图"
+        PrefsManager.DrawerItemId.PRIVACY -> "隐私"
         PrefsManager.DrawerItemId.FAVORITES -> "收藏"
         PrefsManager.DrawerItemId.DRAFTS -> "速记"
         PrefsManager.DrawerItemId.TAGS -> "标签"
@@ -455,7 +473,6 @@ internal fun defaultDrawerItemLabel(itemId: PrefsManager.DrawerItemId): String =
         PrefsManager.DrawerItemId.RELATIONSHIP_GRAPH -> "关系"
         PrefsManager.DrawerItemId.ARCHIVE -> "归档"
         PrefsManager.DrawerItemId.TRASH -> "废弃"
-        PrefsManager.DrawerItemId.PRIVACY -> "隐私"
         PrefsManager.DrawerItemId.ONBOARDING -> "介绍"
         PrefsManager.DrawerItemId.SETTINGS -> "设置"
     }
@@ -466,6 +483,7 @@ internal fun englishDrawerItemLabel(itemId: PrefsManager.DrawerItemId): String =
         PrefsManager.DrawerItemId.RECENT -> "Recent"
         PrefsManager.DrawerItemId.TASKS -> "Tasks"
         PrefsManager.DrawerItemId.NEW_DRAWING -> "New drawing"
+        PrefsManager.DrawerItemId.PRIVACY -> "Privacy"
         PrefsManager.DrawerItemId.FAVORITES -> "Favorites"
         PrefsManager.DrawerItemId.DRAFTS -> "Quick notes"
         PrefsManager.DrawerItemId.TAGS -> "Tags"
@@ -476,7 +494,6 @@ internal fun englishDrawerItemLabel(itemId: PrefsManager.DrawerItemId): String =
         PrefsManager.DrawerItemId.RELATIONSHIP_GRAPH -> "Relations"
         PrefsManager.DrawerItemId.ARCHIVE -> "Archive"
         PrefsManager.DrawerItemId.TRASH -> "Trash"
-        PrefsManager.DrawerItemId.PRIVACY -> "Privacy"
         PrefsManager.DrawerItemId.ONBOARDING -> "Intro"
         PrefsManager.DrawerItemId.SETTINGS -> "Settings"
     }

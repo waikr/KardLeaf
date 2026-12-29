@@ -7,7 +7,13 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Typeface
+import androidx.core.widget.doOnTextChanged
+import androidx.core.view.doOnNextLayout
+import com.kangle.kardleaf.ui.editor.typography.BODY_INSET_DP
+import com.kangle.kardleaf.ui.editor.typography.ParagraphSpacing
+import com.kangle.kardleaf.ui.editor.typography.ResolvedTypography
+import com.kangle.kardleaf.ui.editor.typography.applyTypography
+import com.kangle.kardleaf.ui.editor.typography.refreshLineHeights
 import android.os.Build
 import android.os.SystemClock
 import android.text.Editable
@@ -19,7 +25,6 @@ import android.text.TextWatcher
 import android.text.style.BackgroundColorSpan
 import android.text.style.LineHeightSpan
 import android.text.style.UpdateAppearance
-import android.text.style.UpdateLayout
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Choreographer
@@ -47,6 +52,7 @@ import androidx.core.content.getSystemService
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnPreDraw
 import androidx.core.widget.NestedScrollView
 import com.kangle.kardleaf.BuildConfig
 import com.kangle.kardleaf.data.utils.EditorOpenSession
@@ -179,9 +185,21 @@ internal class QuillpadInlineImageLineHeightSpan(
     val syntaxEnd: Int,
     val syntaxLineStart: Int,
     val syntaxLineEnd: Int,
-) : LineHeightSpan, UpdateLayout {
+) : LineHeightSpan {
     var hiddenForSelection: Boolean = false
     var diagnosticBaseline: QuillpadImageLayoutBaseline? = null
+
+    fun attachTo(text: Spannable, start: Int, end: Int) {
+        text.setSpan(this, start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (!hiddenForSelection) text.refreshLineHeights(start, end)
+    }
+
+    fun detachFrom(text: Spannable) {
+        val start = text.getSpanStart(this)
+        val end = text.getSpanEnd(this)
+        text.removeSpan(this)
+        if (!hiddenForSelection && start >= 0 && end > start) text.refreshLineHeights(start, end)
+    }
 
     override fun chooseHeight(
         text: CharSequence?,
@@ -222,7 +240,9 @@ internal class QuillpadInlineImageLineHeightSpan(
         return if (lower == upper) {
             lower in paragraphStart..paragraphEnd
         } else {
-            lower <= paragraphEnd && upper >= paragraphStart
+            // Android excludes the upper offset. Selecting the preceding line
+            // through its newline doesn't select this image paragraph.
+            lower <= paragraphEnd && upper > paragraphStart
         }
     }
 }
@@ -245,11 +265,7 @@ private data class QuillpadEditorConfig(
     val textColor: Int,
     val hintColor: Int,
     val titleTextSizeSp: Float,
-    val contentTextSizeSp: Float,
-    val contentLineHeightMultiplier: Float,
-    val contentLetterSpacingSp: Float,
-    val contentParagraphSpacingDp: Float,
-    val contentFontFamily: String,
+    val typography: ResolvedTypography,
     val showTitle: Boolean,
     val currentFolder: String,
     val inlineImagePreviewEnabled: Boolean,
@@ -382,12 +398,10 @@ private class KernelExtendedEditText(
             if (start >= 0 && end > start) {
                 val baseline = captureImageLayoutBaseline(span)
                 logImageLayout("layoutBefore reason=selection", span, baseline)
-                logImageLayout("spanRemove reason=selection", span, requestLayoutCalled = true)
-                editable.removeSpan(span)
                 span.hiddenForSelection = hidden
                 span.diagnosticBaseline = baseline
-                editable.setSpan(span, start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                logImageLayout("spanApply reason=selection hidden=$hidden", span, requestLayoutCalled = true)
+                editable.refreshLineHeights(start, end)
+                logImageLayout("visibilityChanged hidden=$hidden", span, requestLayoutCalled = true)
                 changedSpans += span
             }
         }
@@ -454,7 +468,6 @@ private class KernelExtendedEditText(
         canvas.save()
         canvas.translate(totalPaddingLeft.toFloat() - scrollX, totalPaddingTop.toFloat() - scrollY)
         imagePreviewItems.forEach { item ->
-            if (item.hiddenForSelection) return@forEach
             val bounds = previewBounds(item, layout) ?: return@forEach
             val radius = resources.displayMetrics.density * 8f
             previewClipPath.reset()
@@ -798,7 +811,7 @@ private class KernelExtendedEditText(
         span.diagnosticBaseline = captureImageLayoutBaseline(span)
         span.hiddenForSelection = span.shouldHideForSelection(editable, hasFocus() && previewTouchReference == null)
         logImageLayout("layoutBefore", span, span.diagnosticBaseline)
-        editable.setSpan(span, spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        span.attachTo(editable, spanStart, spanEnd)
         logImageLayout("spanApply", span, requestLayoutCalled = true)
         imagePreviewItems = (imagePreviewItems + span).sortedBy(editable::getSpanStart)
         imagePreviewAppliedFolder = folder
@@ -821,7 +834,7 @@ private class KernelExtendedEditText(
         spans.forEach { span ->
             logImageLayout("layoutBefore reason=remove", span, captureImageLayoutBaseline(span))
             logImageLayout("spanRemove", span, requestLayoutCalled = true)
-            editable?.removeSpan(span)
+            if (editable != null) span.detachFrom(editable)
             recycleBitmap(span.bitmap)
         }
         imagePreviewItems = imagePreviewItems.filterNot(spans::contains)
@@ -1170,6 +1183,7 @@ private class KernelExtendedEditText(
         item: QuillpadInlineImageLineHeightSpan,
         textLayout: android.text.Layout,
     ): RectF? {
+        if (item.hiddenForSelection) return null
         val editable = text ?: return null
         val spanEnd = editable.getSpanEnd(item)
         if (spanEnd <= 0 || editable.isEmpty()) return null
@@ -1245,8 +1259,8 @@ internal class KardLeafQuillpadEditorView
         private var pendingPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
         private var initialViewportAnchor: EditorViewportAnchor? = null
         private var appliedConfig: QuillpadEditorConfig? = null
-        private var cachedTypefaceFamily: String? = null
-        private var cachedTypeface: Typeface? = null
+        private val paragraphs = ParagraphSpacing()
+        private var pendingReflow = false
         private var androidViewUpdateCount = 0
         private var configureCount = 0
         private var configureAppliedCount = 0
@@ -1397,6 +1411,14 @@ internal class KardLeafQuillpadEditorView
                 override fun afterTextChanged(s: Editable?) {
                     if (programmaticChange || continuingList) return
                     if (changedText.endsWith('\n')) continueMarkdownLine(s ?: return)
+                    // minLines can keep the view bounds unchanged while the caret moves down.
+                    if (imeBottom > 0 && contentEditText.hasFocus()) {
+                        contentEditText.doOnPreDraw {
+                            if (imeBottom > 0 && !contentEditText.hasSelection()) {
+                                requestCursorRectangle("CONTENT_EDIT")
+                            }
+                        }
+                    }
                     contentChangedCallback?.invoke()
                 }
             }
@@ -1423,13 +1445,13 @@ internal class KardLeafQuillpadEditorView
             editorColumn.apply {
                 orientation = LinearLayout.VERTICAL
                 clipToPadding = false
-                setPadding(dp(16), dp(6), dp(16), dp(24))
+                setPadding(0, dp(6), 0, dp(24))
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
             }
             titleEditText.apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 setBackgroundColor(AndroidColor.TRANSPARENT)
-                setPadding(0, 0, 0, dp(8))
+                setPadding(dp(BODY_INSET_DP), 0, dp(BODY_INSET_DP), dp(8))
                 setSingleLine(true)
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                 layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
@@ -1447,6 +1469,9 @@ internal class KardLeafQuillpadEditorView
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                 layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
                 enableUndoRedo()
+                doOnTextChanged { text, start, _, count ->
+                    if (text is Spannable) paragraphs.changed(text, start, count)
+                }
                 addTextChangedListener(contentWatcher)
                 setOnCanUndoRedoListener { _, _ -> undoRedoChangedCallback?.invoke() }
                 onSelectionChangedListener = { start, end ->
@@ -1587,7 +1612,7 @@ internal class KardLeafQuillpadEditorView
 
         fun updateComposeImeBottom(bottom: Int) {
             recordComposeImeBottom(bottom)
-            if (imeBottom == bottom) return
+            if (imeBottom == bottom && scrollView.paddingBottom == bottom) return
             imeBottom = bottom
             imeVisibleOrAnimating = bottom > 0
             scrollView.setPadding(
@@ -1749,6 +1774,9 @@ internal class KardLeafQuillpadEditorView
                 }
                 event.startsWith("editTextLayout role=content") -> {
                     layoutCount++
+                    if (com.kangle.kardleaf.BuildConfig.DEBUG && android.util.Log.isLoggable("KLTypography", android.util.Log.DEBUG)) {
+                        traceLayout()
+                    }
                     currentTextGeneration?.let { generation ->
                         if (
                             contentLength() == generation.contentLength &&
@@ -1763,6 +1791,26 @@ internal class KardLeafQuillpadEditorView
                 }
             }
             logIme(event)
+        }
+
+        private fun traceLayout() {
+            val style = appliedConfig?.typography ?: return
+            val edit = contentEditText
+            val layout = edit.layout ?: return
+            val top = scrollView.scrollY - edit.top - edit.totalPaddingTop
+            val start = layout.getLineForVertical(top)
+            val end = layout.getLineForVertical(top + scrollView.height)
+            val bounds = (start..minOf(end, start + 39)).joinToString { line ->
+                val left = layout.getLineLeft(line)
+                val right = layout.getLineRight(line)
+                val flag = if (left < 0 || right > layout.width) "!" else ""
+                "$flag$line[${layout.getLineStart(line)},${layout.getLineEnd(line)})=$left..$right"
+            }
+            android.util.Log.d("KLTypography", "Beta #$layoutCount t=${SystemClock.uptimeMillis()} " +
+                "view=${edit.width} body=${layout.width} padding=${edit.totalPaddingLeft},${edit.totalPaddingRight} " +
+                "scroll=${edit.scrollX},${scrollView.scrollY} font=${style.familyKind} size=${style.config.sizeSp}sp/${edit.textSize}px " +
+                "scale=${style.fontScale} height=${edit.lineSpacingMultiplier} add=${edit.lineSpacingExtra} " +
+                "paragraph=${style.config.paragraphDp}dp em=${edit.letterSpacing} fm=${edit.paint.fontMetricsInt} lines=$bounds")
         }
 
         private fun logBetaDiagnostic(
@@ -1781,9 +1829,9 @@ internal class KardLeafQuillpadEditorView
                     "documentGeneration=${openSession?.contentGeneration ?: -1} " +
                     "textGeneration=${generation?.sessionId ?: -1}.${generation?.sequence ?: -1} " +
                     "textLen=${text.length} textHash=${text.hashCode()} " +
-                    "fontSizeSp=${config?.contentTextSizeSp ?: -1f} font=${config?.contentFontFamily ?: "unknown"} " +
+                    "fontSizeSp=${config?.typography?.config?.sizeSp ?: -1f} font=${config?.typography?.familyKind ?: "unknown"} " +
                     "lineHeightMultiplier=${contentEditText.lineSpacingMultiplier} lineSpacingExtraPx=${contentEditText.lineSpacingExtra} " +
-                    "letterSpacingSp=${config?.contentLetterSpacingSp ?: -1f} letterSpacingEm=${contentEditText.letterSpacing} " +
+                    "letterSpacingSp=${config?.typography?.config?.letterSp ?: -1f} letterSpacingEm=${contentEditText.letterSpacing} " +
                     "textScaleX=${contentEditText.paint.textScaleX} includeFontPadding=${contentEditText.includeFontPadding} " +
                     "breakStrategy=${contentEditText.breakStrategy} hyphenationFrequency=${contentEditText.hyphenationFrequency} " +
                     "viewWidth=${contentEditText.width} measuredHeight=${contentEditText.measuredHeight} " +
@@ -1828,11 +1876,7 @@ internal class KardLeafQuillpadEditorView
             textColor: Int,
             hintColor: Int,
             titleTextSizeSp: Float,
-            contentTextSizeSp: Float,
-            contentLineHeightMultiplier: Float,
-            contentLetterSpacingSp: Float,
-            contentParagraphSpacingDp: Float,
-            contentFontFamily: String,
+            typography: ResolvedTypography,
             showTitle: Boolean,
             currentFolder: String = "",
             inlineImagePreviewEnabled: Boolean = true,
@@ -1855,7 +1899,7 @@ internal class KardLeafQuillpadEditorView
             contentEditText.configureInlineImagePreview(
                 enabled = inlineImagePreviewEnabled && !readOnly,
                 currentFolder = currentFolder,
-                lineSpacingMultiplier = contentLineHeightMultiplier,
+                lineSpacingMultiplier = typography.config.height,
                 onClick = onInlineImageClicked,
             )
             val config =
@@ -1865,11 +1909,7 @@ internal class KardLeafQuillpadEditorView
                     textColor = textColor,
                     hintColor = hintColor,
                     titleTextSizeSp = titleTextSizeSp,
-                    contentTextSizeSp = contentTextSizeSp,
-                    contentLineHeightMultiplier = contentLineHeightMultiplier,
-                    contentLetterSpacingSp = contentLetterSpacingSp,
-                    contentParagraphSpacingDp = contentParagraphSpacingDp,
-                    contentFontFamily = contentFontFamily,
+                    typography = typography,
                     showTitle = showTitle,
                     currentFolder = currentFolder,
                     inlineImagePreviewEnabled = inlineImagePreviewEnabled,
@@ -1879,15 +1919,8 @@ internal class KardLeafQuillpadEditorView
                 logIme("configure skipped=same")
                 return
             }
-            val typographyChanged =
-                appliedConfig?.let { previous ->
-                    previous.titleTextSizeSp != config.titleTextSizeSp ||
-                        previous.contentTextSizeSp != config.contentTextSizeSp ||
-                        previous.contentLineHeightMultiplier != config.contentLineHeightMultiplier ||
-                        previous.contentLetterSpacingSp != config.contentLetterSpacingSp ||
-                        previous.contentParagraphSpacingDp != config.contentParagraphSpacingDp ||
-                        previous.contentFontFamily != config.contentFontFamily
-                } ?: true
+            val typographyChanged = appliedConfig?.typography != typography
+            if (typographyChanged && appliedConfig != null) preserveReadingPosition()
             appliedConfig = config
             configureAppliedCount++
             logIme("configure applied=true")
@@ -1906,10 +1939,10 @@ internal class KardLeafQuillpadEditorView
                 hint = contentHint
                 setTextColor(textColor)
                 setHintTextColor(hintColor)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, contentTextSizeSp)
-                typeface = editorTypeface(contentFontFamily)
-                setLineSpacing(0f, contentLineHeightMultiplier)
-                letterSpacing = contentLetterSpacingSp / contentTextSizeSp.coerceAtLeast(1f)
+                if (typographyChanged) {
+                    applyTypography(typography)
+                    paragraphs.configure(text, typography)
+                }
                 isFocusable = !readOnly
                 isFocusableInTouchMode = !readOnly
                 isCursorVisible = !readOnly
@@ -1989,6 +2022,7 @@ internal class KardLeafQuillpadEditorView
             try {
                 titleEditText.withoutTextWatchers { setText(title) }
                 contentEditText.withoutTextWatchers { setText(content) }
+                paragraphs.changed(contentEditText.text, 0, content.length)
                 val start = selection.start.coerceIn(0, content.length)
                 val end = selection.end.coerceIn(0, content.length)
                 contentEditText.setSelection(start, end)
@@ -2438,19 +2472,31 @@ internal class KardLeafQuillpadEditorView
 
         private fun dp(value: Float): Int = (value * resources.displayMetrics.density).roundToInt()
 
-        private fun editorTypeface(fontFamily: String): Typeface {
-            val normalized = fontFamily.trim().lowercase()
-            if (cachedTypefaceFamily == normalized) return cachedTypeface ?: Typeface.DEFAULT
-            val typeface =
-                when (normalized) {
-                    "system", "sans", "sans-serif" -> Typeface.DEFAULT
-                    "serif" -> Typeface.SERIF
-                    "monospace" -> Typeface.MONOSPACE
-                    else -> Typeface.create(fontFamily.trim(), Typeface.NORMAL)
-                }
-            cachedTypefaceFamily = normalized
-            cachedTypeface = typeface
-            return typeface
+        fun observePreviewHeight(onHeight: (Int) -> Unit) {
+            contentEditText.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                val layout = contentEditText.layout ?: return@addOnLayoutChangeListener
+                onHeight(contentEditText.top + contentEditText.totalPaddingTop +
+                    layout.getLineTop(minOf(5, layout.lineCount)))
+            }
+        }
+
+        private fun preserveReadingPosition() {
+            val layout = contentEditText.layout ?: return
+            val scroll = scrollView.scrollY
+            if (scroll <= 0 || pendingReflow || initialViewportAnchor != null) return
+            val generation = currentTextGeneration
+            val line = layout.getLineForVertical(scroll - contentEditText.top - contentEditText.totalPaddingTop)
+            val offset = layout.getLineStart(line)
+            val delta = scroll - layout.getLineTop(line)
+            val atEnd = scroll == maxScrollY()
+            pendingReflow = true
+            doOnNextLayout {
+                pendingReflow = false
+                val updated = contentEditText.layout ?: return@doOnNextLayout
+                if (generation != currentTextGeneration || initialViewportAnchor != null) return@doOnNextLayout
+                val target = if (atEnd) maxScrollY() else updated.getLineTop(updated.getLineForOffset(offset.coerceAtMost(contentLength()))) + delta
+                scrollView.scrollTo(0, target.coerceIn(0, maxScrollY()))
+            }
         }
 
     }
@@ -2474,11 +2520,7 @@ internal fun KardLeafQuillpadEditor(
     textColor: Color,
     hintColor: Color,
     titleTextSize: TextUnit = 22.sp,
-    contentTextSize: TextUnit = 16.sp,
-    contentLineHeightMultiplier: Float = 1.55f,
-    contentLetterSpacingSp: Float = 0f,
-    contentParagraphSpacingDp: Float = 8f,
-    contentFontFamily: String = "system",
+    typography: ResolvedTypography,
     active: Boolean = true,
     requestFocusToken: Int = 0,
     onFocusRequestHandled: (Int) -> Unit = {},
@@ -2493,6 +2535,7 @@ internal fun KardLeafQuillpadEditor(
     onFrameCommitted: (Long) -> Unit = {},
     userPerfOpenStartRealtimeMs: Long? = null,
     userPerfSizeTier: String = "unknown",
+    onPreviewHeight: ((Int) -> Unit)? = null,
 ) {
     controller.acceptInitialSnapshot(documentKey, initialTitle, initialContent, initialSelection)
     val currentOnTitleChanged = rememberUpdatedState(onTitleChanged)
@@ -2517,6 +2560,7 @@ internal fun KardLeafQuillpadEditor(
             val start = SystemClock.elapsedRealtime()
             KardLeafQuillpadEditorView(context).also { view ->
                 viewRef.set(view)
+                onPreviewHeight?.let(view::observePreviewHeight)
                 view.setInitialViewportAnchor(initialViewportAnchor)
                 KardLeafLog.d(
                     QUILLPAD_PERF_TAG,
@@ -2533,7 +2577,6 @@ internal fun KardLeafQuillpadEditor(
                 if (active) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             if (!active) view.clearFocus()
             val titleSize = if (titleTextSize == TextUnit.Unspecified) 22f else titleTextSize.value
-            val contentSize = if (contentTextSize == TextUnit.Unspecified) 16f else contentTextSize.value
             view.configureUserPerf(
                 session = openSession,
                 openStartRealtimeMs = userPerfOpenStartRealtimeMs,
@@ -2548,11 +2591,7 @@ internal fun KardLeafQuillpadEditor(
                 textColor = textColor.toArgb(),
                 hintColor = hintColor.toArgb(),
                 titleTextSizeSp = titleSize,
-                contentTextSizeSp = contentSize,
-                contentLineHeightMultiplier = contentLineHeightMultiplier,
-                contentLetterSpacingSp = contentLetterSpacingSp,
-                contentParagraphSpacingDp = contentParagraphSpacingDp,
-                contentFontFamily = contentFontFamily,
+                typography = typography,
                 showTitle = showTitle,
                 currentFolder = currentFolder,
                 inlineImagePreviewEnabled = inlineImagePreviewEnabled,

@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.data.database
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.room.Dao
 import androidx.room.Delete
 import androidx.room.Insert
@@ -83,18 +84,18 @@ interface TaskDao {
         """
         SELECT filePath AS notePath, title, content, lastModifiedMs AS updatedAt
         FROM notes
-        WHERE isTrashed = 0 AND isArchived = 0
+        WHERE isTrashed = 0 AND isArchived = 0 AND ${FolderLock.VISIBLE_SQL}
             AND (content LIKE '%[ ]%' OR content LIKE '%[x]%' OR content LIKE '%[X]%')
         ORDER BY lastModifiedMs DESC
         """,
     )
-    fun observeMarkdownTaskSources(): Flow<List<MarkdownTaskSource>>
+    fun observeMarkdownTaskSources(includePrivate: Boolean = false): Flow<List<MarkdownTaskSource>>
 
     @Query(
         """
         SELECT filePath AS notePath, title, content, lastModifiedMs AS updatedAt
         FROM notes
-        WHERE filePath = :notePath AND isTrashed = 0 AND isArchived = 0
+        WHERE filePath = :notePath AND isTrashed = 0 AND isArchived = 0 AND ${FolderLock.PUBLIC_FOLDER_SQL}
         LIMIT 1
         """,
     )

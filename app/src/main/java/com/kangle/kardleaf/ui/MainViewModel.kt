@@ -1,11 +1,14 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import com.kangle.kardleaf.data.utils.EditorOpenSession
 import com.kangle.kardleaf.data.utils.KardLeafLog
+import com.kangle.kardleaf.data.utils.EditorBackTrace
 import com.kangle.kardleaf.data.utils.KardLeafLogTags
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.kangle.kardleaf.data.model.HistoryCleanupPreview
@@ -22,11 +25,14 @@ import com.kangle.kardleaf.data.repository.MergeNotesResult
 import com.kangle.kardleaf.data.repository.PrefsManager
 import com.kangle.kardleaf.data.repository.RefreshResult
 import com.kangle.kardleaf.data.repository.RoomNoteRepository
+import com.kangle.kardleaf.data.repository.isJenc
+import com.kangle.kardleaf.data.repository.MarkorBatch
+import com.kangle.kardleaf.data.repository.MarkorPasswordRequired
+import com.kangle.kardleaf.data.repository.noteBaseName
+import com.kangle.kardleaf.data.repository.noteSuffix
 import com.kangle.kardleaf.data.utils.NoteFormatUtils
 import com.kangle.kardleaf.data.utils.NoteTextStats
 import com.kangle.kardleaf.data.utils.SearchQueryUtils
-import com.kangle.kardleaf.ui.viewmodel.PrivacyViewModel
-import com.kangle.kardleaf.ui.viewmodel.SettingsViewModel
 import com.kangle.kardleaf.ui.viewmodel.EditorViewModel
 import com.kangle.kardleaf.ui.viewmodel.DashboardViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +51,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -63,12 +70,10 @@ private const val FILE_TREE_TRACE_TAG = "KardLeafFileTree"
 private val FOLDER_NAVIGATION_TRACE_TAG = KardLeafLogTags.FOLDER_NAVIGATION
 private const val ALL_NOTES_CUSTOM_SORT_KEY = "__kardleaf_all_notes__"
 class MainViewModel(
-    private val repository: RoomNoteRepository,
+    internal val repository: RoomNoteRepository,
     private val metadataManager: MetadataManager,
     private val prefsManager: PrefsManager,
 ) : ViewModel() {
-    private val privacyViewModel = PrivacyViewModel(repository, viewModelScope)
-    private val settingsViewModel = SettingsViewModel(repository, viewModelScope)
     private val editorViewModel = EditorViewModel(repository, viewModelScope)
     private val dashboardViewModel = DashboardViewModel(prefsManager)
     private var notesRawEmissionCount = 0
@@ -180,13 +185,14 @@ class MainViewModel(
     val wikilinkPrompt: StateFlow<WikilinkPrompt?> = _wikilinkPrompt.asStateFlow()
     private var editorSearchJumpRequestId = 0L
 
-    private sealed interface PendingNoteUndo {
+    internal sealed interface PendingNoteUndo {
         data class Restore(val noteIds: List<String>) : PendingNoteUndo
 
         data class MoveBack(val moves: List<RoomNoteRepository.MovedNotePath>) : PendingNoteUndo
     }
 
-    private var pendingNoteUndo: PendingNoteUndo? = null
+    internal var pendingNoteUndo: PendingNoteUndo? = null
+        private set
     private var pendingNoteUndoJob: Job? = null
 
     sealed interface NoteFilter {
@@ -685,28 +691,58 @@ class MainViewModel(
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    @Volatile private var activeEditorSaves = 0
+    private val pendingExitSaves = mutableMapOf<Pair<String?, String>, CompletableDeferred<Note?>>()
+    private class FailedExitSave(val root: String?, val note: Note, val oldFile: java.io.File?)
+    private val failedExitSaves = mutableStateListOf<FailedExitSave>()
+    internal val hasFailedExitSave get() = failedExitSaves.any { it.root == prefsManager.getRootUri() }
+    internal val editorBusy: Boolean
+        get() = isEditorOpen.value || isOpeningNoteContent.value || editorDirty.value || activeEditorSaves > 0 || hasFailedExitSave
+
+    internal val folderLocks = FolderLocks(
+        repository, prefsManager, viewModelScope,
+        readyToChange = {
+            !editorBusy &&
+                !isLoading.value && !_isImportingLibrary.value && currentScreen.value != Screen.Tasks
+        },
+        onRelock = {
+            clearSelection()
+            clearSearch()
+            pendingNoteUndo = null
+            _wikilinkPrompt.value = null
+            if (markorRequest.value?.let { !it.folder && FolderLock.contains(it.path) } == true) markorRequest.value = null
+            if (!isEditorOpen.value) {
+                openNoteRequestVersion++
+                _isOpeningNoteContent.value = false
+                if (_currentFilter.value !is NoteFilter.Label) setFilter(NoteFilter.All)
+                navigateTo(Screen.Dashboard)
+            }
+            isEditorOpen.value
+        },
+        onMoved = { old, destination ->
+            _tempLabels.update { labels -> labels.filterNot { it == old || it.startsWith("$old/") }.toSet() }
+            clearSelection()
+            clearSearch()
+            pendingNoteUndo = null
+            val filter = _currentFilter.value as? NoteFilter.Label
+            if (filter != null && (filter.name == old || filter.name.startsWith("$old/"))) {
+                setFilter(NoteFilter.Label(remapTreePath(filter.name, old, destination)))
+            }
+            _folderManagerOrderVersion.value++
+        },
+    )
+
     private val _tempLabels = MutableStateFlow<Set<String>>(emptySet())
 
-    val labels: StateFlow<List<String>> =
-        combine(
-            repository.getLabels(),
-            _tempLabels,
-            _hiddenFoldersVersion,
-        ) { dbLabels, tempLabels, _ ->
-            val hiddenFolders = hiddenFolderPaths()
-            (dbLabels + tempLabels)
-                .distinct()
-                .filterNot { isHiddenFolderPath(it, hiddenFolders) }
-                .sorted()
+    val allLabels: StateFlow<List<String>> =
+        combine(repository.getLabels(), _tempLabels) { dbLabels, tempLabels ->
+            (dbLabels + tempLabels).distinct().sortedBy(FolderLock::displayPath)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val allLabels: StateFlow<List<String>> =
-        combine(
-            repository.getLabels(),
-            _tempLabels,
-            _hiddenFoldersVersion,
-        ) { dbLabels, tempLabels, _ ->
-            (dbLabels + tempLabels).distinct().sorted()
+    val labels: StateFlow<List<String>> =
+        combine(allLabels, _hiddenFoldersVersion) { paths, _ ->
+            val hiddenFolders = hiddenFolderPaths()
+            paths.filterNot { FolderLock.inPrivateFolder(it) || isHiddenFolderPath(it, hiddenFolders) }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val childFolders: StateFlow<List<String>> =
@@ -738,36 +774,48 @@ class MainViewModel(
     private val _isEditorOpen = MutableStateFlow(false)
     val isEditorOpen: StateFlow<Boolean> = _isEditorOpen.asStateFlow()
 
-    private val _s3Applying = MutableStateFlow(false)
-    val s3Applying: StateFlow<Boolean> = _s3Applying.asStateFlow()
+    private val _syncApplying = MutableStateFlow(false)
+    val syncApplying: StateFlow<Boolean> = _syncApplying.asStateFlow()
 
-    private suspend fun beginS3Apply() = kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
-        check(!_isEditorOpen.value && !_editorDirty.value && !_isImportingLibrary.value && _currentScreen.value != Screen.Tasks) {
-            "请先关闭编辑器或任务页面，再接收 S3 文件"
+    private suspend fun beginSyncApply() = kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+        check(!editorBusy && !_isImportingLibrary.value && _currentScreen.value != Screen.Tasks) {
+            "请先关闭编辑器或任务页面，再接收同步文件"
         }
-        _s3Applying.value = true
+        _syncApplying.value = true
         externalRefreshJob?.cancel()
     }
 
-    internal suspend fun withS3LocalAccess(applying: Boolean, block: suspend () -> Unit) {
-        if (applying) beginS3Apply()
+    internal fun syncRoot(root: String) = repository.syncRoot(root)
+
+    internal suspend fun withSyncLocalAccess(applying: Boolean, block: suspend () -> Unit) {
+        if (applying) beginSyncApply()
         try {
             val dispatcher = if (applying) Dispatchers.IO + kotlinx.coroutines.NonCancellable else Dispatchers.IO
-            kotlinx.coroutines.withContext(dispatcher) { repository.withS3FileAccess(applying, block) }
+            kotlinx.coroutines.withContext(dispatcher) { repository.withSyncFileAccess(applying, block) }
         } finally {
-            if (applying) kotlinx.coroutines.withContext(Dispatchers.Main.immediate + kotlinx.coroutines.NonCancellable) { _s3Applying.value = false }
+            if (applying) kotlinx.coroutines.withContext(Dispatchers.Main.immediate + kotlinx.coroutines.NonCancellable) { _syncApplying.value = false }
         }
     }
 
-    internal suspend fun refreshAfterS3() {
-        beginS3Apply()
+    internal suspend fun refreshAfterSync(writtenNames: Set<String>, restoreViewport: Boolean): RefreshResult {
+        val viewport = kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+            if (editorBusy) throw com.kangle.kardleaf.data.sync.SavePending()
+            if (restoreViewport) captureDashboardViewport() else null
+        }
+        val result = kotlinx.coroutines.withContext(Dispatchers.IO) { repository.refreshAfterSync(writtenNames) }
+        if (!result.success) return result
+        // Task reconciliation may write Markdown. Recheck the editor after indexing.
+        beginSyncApply()
         try {
-            kotlinx.coroutines.withContext(Dispatchers.IO) {
-                val result = repository.refreshAfterS3()
-                check(result.success) { "S3 文件已保存，本地缓存刷新失败；下次同步将重试" }
+            kotlinx.coroutines.withContext(Dispatchers.IO) { repository.refreshTasksAfterSync() }
+            kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                if (viewport != null && _currentScreen.value == Screen.Dashboard && !editorBusy) {
+                    applyRefreshViewportPolicy(NoteRefreshReason.EXTERNAL_OBSERVER, viewport, result)
+                }
             }
+            return result
         } finally {
-            kotlinx.coroutines.withContext(Dispatchers.Main.immediate + kotlinx.coroutines.NonCancellable) { _s3Applying.value = false }
+            kotlinx.coroutines.withContext(Dispatchers.Main.immediate + kotlinx.coroutines.NonCancellable) { _syncApplying.value = false }
         }
     }
 
@@ -804,7 +852,9 @@ class MainViewModel(
     private var dashboardViewportAtTop = true
     private var nextDashboardScrollIntentId = 0L
     private var externalRefreshJob: Job? = null
-    private var openNoteRequestVersion = 0
+    internal var openNoteRequestVersion = 0
+        private set
+    private var editorRevision = 0L
     private var lastOpenNoteShownAtMs = 0L
     private var lastOpenNoteShownPath: String? = null
 
@@ -915,7 +965,6 @@ class MainViewModel(
                 NoteRefreshReason.VAULT_SWITCH_REFRESH -> DashboardScrollReason.VAULT_SWITCH_REFRESH
                 NoteRefreshReason.RESUME_REFRESH -> DashboardScrollReason.RESUME_REFRESH
                 NoteRefreshReason.EXTERNAL_OBSERVER -> DashboardScrollReason.EXTERNAL_OBSERVER
-                NoteRefreshReason.WEBDAV_REFRESH -> DashboardScrollReason.WEBDAV_REFRESH
             }
         if (snapshot.filter != _currentFilter.value || snapshot.searchActive != isDashboardSearchActive()) return
         requestDashboardScroll(
@@ -1015,28 +1064,47 @@ class MainViewModel(
         showVaultSwitchProgress: Boolean = false,
         reason: NoteRefreshReason = NoteRefreshReason.LOCAL,
         forceTop: Boolean = false,
-    ) {
+        syncController: com.kangle.kardleaf.data.sync.SyncController? = null,
+        onFailed: (String) -> Unit = {},
+    ): Job {
         val startMs = SystemClock.elapsedRealtime()
         val viewportSnapshot = captureDashboardViewport()
         logStartupPerf("refreshNotes start reason=$reason loadingBefore=${_isLoading.value}")
         if (showVaultSwitchProgress) {
             _isVaultSwitchRefreshing.value = true
         }
-        viewModelScope.launch {
+        return viewModelScope.launch {
             _isLoading.value = true
             try {
                 kotlinx.coroutines.yield()
                 logStartupPerf("refreshNotes repository start elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
-                val result = repository.refreshNotes()
+                // Inactive libraries leave a durable refresh marker, even for same-size replacements.
+                val pending = prefsManager.getRootUri()?.let { syncController?.retryPendingRefresh(it, restoreViewport = false) }
+                val result = pending ?: if (reason == NoteRefreshReason.USER_PULL_REFRESH) {
+                    repository.refreshNotesForUser()
+                } else repository.refreshNotes()
+                if (!result.success) onFailed("刷新未完成，请检查笔记库权限或稍后重试")
                 if (showVaultSwitchProgress) {
                     repository.isIndexing.first { isIndexing -> !isIndexing }
                 }
                 applyRefreshViewportPolicy(reason, viewportSnapshot, result, forceTop = forceTop)
                 logStartupPerf("refreshNotes repository done elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
                 cleanupExpiredTrashIfNeeded()
+                if (result.success && (reason == NoteRefreshReason.COLD_START_REFRESH || reason == NoteRefreshReason.VAULT_SWITCH_REFRESH)) {
+                    val batch = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        prefsManager.getRootUri()?.let(prefsManager::markorBatch)
+                    }
+                    if (batch != null && markorProgress.value == null) {
+                        repository.isIndexing.first { !it }
+                        interruptedMarkor.value = batch
+                    }
+                }
                 logStartupPerf("refreshNotes cleanup done elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 KardLeafLog.e("MainViewModel", "Failed to refresh notes", e)
+                onFailed(com.kangle.kardleaf.data.sync.syncError(e))
             } finally {
                 _isLoading.value = false
                 if (showVaultSwitchProgress) {
@@ -1053,8 +1121,8 @@ class MainViewModel(
         changedPaths: List<String> = emptyList(),
         reason: NoteRefreshReason = NoteRefreshReason.EXTERNAL_OBSERVER,
     ) {
-        if (com.kangle.kardleaf.data.sync.S3SyncGate.activeRoot == prefsManager.getRootUri()) return
-        if (prefsManager.getRootUri()?.let { prefsManager.s3Preferences.needsRefresh(it) } == true) return
+        if (com.kangle.kardleaf.data.sync.SyncGate.activeRoot == prefsManager.getRootUri()) return
+        if (prefsManager.getRootUri()?.let { prefsManager.syncPreferences.needsRefresh(it) } == true) return
         if (_isImportingLibrary.value) {
             logStartupPerf("externalVaultChanged skip library import")
             return
@@ -1144,9 +1212,96 @@ class MainViewModel(
         _isLoading.value = false
     }
 
+    internal val markorRequest = MutableStateFlow<MarkorRequest?>(null)
+    internal val interruptedMarkor = MutableStateFlow<MarkorBatch?>(null)
+    internal val markorProgress = MutableStateFlow<MarkorProgress?>(null)
+    internal val markorNotice = MutableStateFlow<String?>(null)
+    internal val markorResult = MutableStateFlow<String?>(null)
+
+    internal fun runAutomaticEncryption(path: String) {
+        if (markorProgress.value != null || path !in repository.automaticEncryption.value) return
+        repository.automaticEncryption.update { it - path }
+        if (repository.markorPasswords.isEmpty()) {
+            repository.automaticEncryption.value = emptySet()
+            markorResult.value = "加密分类中有未加密的笔记，请添加默认加密密码后刷新笔记库。"
+            return
+        }
+        runMarkor(MarkorRequest(path, MarkorAction.Encrypt, folder = true), "", remember = false)
+    }
+
+    internal fun resumeMarkor(batch: MarkorBatch) {
+        if (!interruptedMarkor.compareAndSet(batch, null) || batch.root != prefsManager.getRootUri()) return
+        val action = if (batch.encrypt) MarkorAction.Encrypt else MarkorAction.Decrypt
+        val request = MarkorRequest(batch.folder, action, folder = true, resume = batch)
+        if (if (batch.encrypt) repository.markorPasswords.isEmpty() else !repository.hasMarkorPassword) {
+            markorRequest.value = request
+        } else {
+            runMarkor(request, "", remember = false)
+        }
+    }
+
+    internal fun manageMarkorPasswords() {
+        markorRequest.value = MarkorRequest("", MarkorAction.Password)
+    }
+
+    internal fun dismissMarkor() {
+        markorRequest.value?.resume?.let { prefsManager.clearMarkorBatch(it.root) }
+        markorRequest.value = null
+    }
+
+    internal fun runMarkor(request: MarkorRequest, password: String, remember: Boolean) {
+        if (markorProgress.value != null) return
+        val action = request.action
+        val batch = request.folder
+        val label = (if (request.resume == null) "正在" else "继续") + action.label
+        markorNotice.value = null
+        markorProgress.value = if (batch) MarkorProgress("$label…", request.path) else MarkorProgress("正在处理…")
+        markorRequest.value = null
+        viewModelScope.launch {
+            try {
+                if (password.isNotEmpty()) {
+                    if (action == MarkorAction.Password) {
+                        repository.unlockMarkor(request.path, password, remember)
+                    } else if (action != MarkorAction.Decrypt) {
+                        repository.setMarkorPasswords(repository.markorPasswords + password, refreshIndex = false)
+                    }
+                }
+                when (action) {
+                    MarkorAction.Password -> if (repository.canRead(request.path)) openNoteByPath(request.path)
+                    MarkorAction.Encrypt, MarkorAction.Decrypt -> {
+                        val result = repository.convertMarkor(
+                            request.path, request.folder, action == MarkorAction.Encrypt, password, remember, request.resume,
+                        ) { done, total ->
+                            markorProgress.value = MarkorProgress("$label · $done / $total 篇", request.path.takeIf { batch })
+                        }
+                        if (!batch && result.success) _selectedNotes.update { it - request.path }
+                        if (batch && result.success && action == MarkorAction.Decrypt) {
+                            FolderLock.destination(request.path)?.let { folderLocks.onMoved(request.path, it) }
+                        }
+                        if (batch && result.success) markorNotice.value = action.label + "完成 · " + result.message
+                        else markorResult.value = result.message
+                    }
+                }
+            } catch (_: MarkorPasswordRequired) {
+                if (batch || repository.canRead(request.path)) markorRequest.value = request.copy(retry = true)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                markorResult.value = if (batch && e !is IllegalStateException) {
+                    "批量转换未完成，请检查文件和存储权限后刷新笔记库。"
+                } else e.message ?: "处理失败，请检查文件和存储权限"
+            } finally {
+                markorProgress.value = null
+            }
+        }
+    }
+
     fun openNoteByPath(notePath: String) {
         val normalizedPath = normalizeNotePath(notePath)
         if (normalizedPath.isBlank()) return
+        if (!repository.canRead(normalizedPath)) {
+            folderLocks.unlock { openNoteByPath(normalizedPath) }
+            return
+        }
         viewModelScope.launch {
             openResolvedNoteByPath(normalizedPath, "openNoteByPath")
         }
@@ -1353,8 +1508,33 @@ class MainViewModel(
         note: Note,
         openSession: EditorOpenSession? = null,
     ) {
+        if (!repository.canRead(note.id)) {
+            folderLocks.unlock { openNoteByPath(note.id) }
+            return
+        }
+        if (!note.id.isJenc() && FolderLock.encrypted(note.folder)) {
+            markorResult.value = "此笔记尚未加密，请检查默认加密密码并刷新笔记库后再打开。"
+            return
+        }
+        val converting = markorProgress.value?.folder
+        if (converting != null && note.id.startsWith("$converting/")) return
+        if (note.file.name.isJenc() && !repository.hasMarkorPassword) {
+            markorRequest.value = MarkorRequest(note.id, MarkorAction.Password)
+            return
+        }
         val requestVersion = ++openNoteRequestVersion
         val notePath = note.file.path
+        // Only a reopen of this note needs the final path and content of its in-flight save.
+        val root = prefsManager.getRootUri()
+        pendingExitSaves[root to notePath]?.let { pending ->
+            viewModelScope.launch {
+                val saved = pending.await() ?: return@launch
+                if (requestVersion == openNoteRequestVersion && root == prefsManager.getRootUri()) {
+                    openNote(saved, openSession)
+                }
+            }
+            return
+        }
         val startMs = SystemClock.elapsedRealtime()
         KardLeafLog.d(
             EDITOR_TRACE_TAG,
@@ -1428,13 +1608,16 @@ class MainViewModel(
                 return@launch
             }
 
+            // A short dashboard excerpt can be the complete text of the *previous* version.
+            val waitForFile = notePath.isJenc() || repository.pendingSyncRefresh()
             val initialNote = when {
+                waitForFile -> null
                 cachedNote?.hasFullEditorContent() == true -> cachedNote
                 note.hasFullEditorContent() -> note
                 else -> null
             }
             val openingCacheNote = when {
-                initialNote != null -> null
+                waitForFile || initialNote != null -> null
                 cachedNote?.content?.isNotEmpty() == true -> cachedNote
                 note.content.isNotEmpty() -> note
                 else -> null
@@ -1518,10 +1701,12 @@ class MainViewModel(
                     "currentFilter=${_currentFilter.value} visibleNotes=${notes.value.size} uiItems=${uiItems.value.size} " +
                     "thread=${Thread.currentThread().name}",
             )
+            var openError: Exception? = null
             val fullNote =
                 try {
-                    repository.getNoteForEditor(notePath, openSession)
+                    repository.getNoteForEditor(notePath, openSession, reportFailure = true)
                 } catch (e: Exception) {
+                    openError = e
                     KardLeafLog.e(EDITOR_TRACE_TAG, "openNote full load failed request=$requestVersion path=$notePath", e)
                     null
                 }
@@ -1554,9 +1739,10 @@ class MainViewModel(
                 val isSameOpenedNote = _isEditorOpen.value && current?.file?.path == notePath
                 val hasNotOpenedYet = !_isEditorOpen.value || current == null
                 val currentContentEmpty = current?.content.isNullOrEmpty()
-                val fullNoteIsSuspiciousBlank =
+                val fullNoteIsSuspiciousBlank = !waitForFile && (
                     fullNote.looksLikeEmptyPlaceholder(current) ||
                         (fullNote.content.isEmpty() && fullNote.contentPreview.isEmpty() && note.contentPreview.isNotEmpty())
+                    )
 
                 KardLeafLog.d(
                     LARGE_NOTE_OPEN_TRACE_TAG,
@@ -1637,6 +1823,10 @@ class MainViewModel(
                 }
             }
 
+            if (fullNote == null && notePath.isJenc()) {
+                markorOpenFailure(notePath, openError)
+                return@launch
+            }
             if (fullNote == null && !_isEditorOpen.value) {
                 // Do not open the editor with the dashboard preview or an empty placeholder.
                 // Keeping the dashboard visible is better than entering a permanently blank note.
@@ -1656,6 +1846,15 @@ class MainViewModel(
                     )
                 }
             }
+        }
+    }
+
+    private fun markorOpenFailure(path: String, error: Exception?) {
+        when (error) {
+            is MarkorPasswordRequired -> markorRequest.value = MarkorRequest(path, MarkorAction.Password, retry = true)
+            is java.nio.charset.CharacterCodingException -> markorResult.value = "文件内容损坏或不是 UTF-8 文本"
+            is IllegalArgumentException, is IllegalStateException -> markorResult.value = error.message ?: "加密文件格式错误"
+            else -> markorResult.value = "无法读取加密文件，请检查文件及存储权限"
         }
     }
 
@@ -1731,6 +1930,21 @@ class MainViewModel(
         draft: KardLeafCustomFeatures.ExternalNoteDraft? = null,
         source: String = "unspecified",
     ) {
+        if (!repository.canRead(draft?.folder.orEmpty())) {
+            folderLocks.unlock { createNote(draft, source) }
+            return
+        }
+        val destination = draft?.folder?.takeIf { it.isNotBlank() }
+            ?: if (draft?.forceRootFolder == true) "" else (_currentFilter.value as? NoteFilter.Label)?.name.orEmpty()
+        if (!repository.canRead(destination)) {
+            folderLocks.notice = "请先点击锁定提示解锁分类"
+            return
+        }
+        if (FolderLock.encrypted(destination) && repository.markorPasswords.isEmpty()) {
+            markorResult.value = "在加密分类中新建笔记需要默认加密密码，请先添加密码后重试。"
+            manageMarkorPasswords()
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         val current = _currentNote.value
         val ageSinceOpen = if (lastOpenNoteShownAtMs > 0L) now - lastOpenNoteShownAtMs else -1L
@@ -1804,6 +2018,7 @@ class MainViewModel(
 
     /** 编辑器标记是否有未保存修改，用于外部文件变化时的冲突检测 */
     fun setEditorDirty(dirty: Boolean) {
+        if (dirty) editorRevision++
         _editorDirty.value = dirty
     }
 
@@ -1878,7 +2093,7 @@ class MainViewModel(
     fun navigateUpFolder(): Boolean {
         val path = (_currentFilter.value as? NoteFilter.Label)?.name.orEmpty()
         if (path.isBlank()) return false
-        val parent = path.substringBeforeLast("/", missingDelimiterValue = "")
+        val parent = if (path == FolderLock.PRIVATE_FOLDER) "" else FolderLock.parent(path)
         val nextFilter = if (parent.isBlank()) NoteFilter.All else NoteFilter.Label(parent)
         KardLeafLog.d(
             CUSTOM_SORT_FLASH_TAG,
@@ -2003,7 +2218,7 @@ class MainViewModel(
                 }
                 _currentNote.update { current ->
                     if (current != null && normalizeNotePath(current.file.path) == oldNotePath) {
-                        current.copy(file = java.io.File(newNotePath), title = java.io.File(newNotePath).nameWithoutExtension)
+                        current.copy(file = java.io.File(newNotePath), title = java.io.File(newNotePath).name.noteBaseName())
                     } else {
                         current
                     }
@@ -2063,13 +2278,45 @@ class MainViewModel(
         }
     }
 
+    internal fun saveOnExit(note: Note, oldFile: java.io.File?, trace: EditorBackTrace?) {
+        val root = prefsManager.getRootUri()
+        val key = oldFile?.let { root to it.path }
+        if (key != null) pendingExitSaves[key] = CompletableDeferred()
+        submitSave(note, oldFile, saveHistory = true, backTrace = trace) { saved ->
+            if (saved == null) failedExitSaves.add(FailedExitSave(root, note, oldFile))
+            if (key != null) pendingExitSaves.remove(key)?.complete(saved)
+            trace?.mark("callback")
+            trace?.report(if (saved != null) "saveComplete" else "saveFailed")
+        }
+    }
+
+    internal fun resolveFailedExitSave(retry: Boolean) {
+        val failed = failedExitSaves.firstOrNull { it.root == prefsManager.getRootUri() } ?: return
+        failedExitSaves.remove(failed)
+        if (retry) saveOnExit(failed.note, failed.oldFile, null)
+    }
+
     fun saveNote(
         note: Note,
         oldFile: java.io.File? = null,
         saveHistory: Boolean = false,
         onResult: (Boolean) -> Unit = {},
     ) {
-        viewModelScope.launch {
+        submitSave(note, oldFile, saveHistory, null) { onResult(it != null) }
+    }
+
+    private fun submitSave(
+        note: Note,
+        oldFile: java.io.File?,
+        saveHistory: Boolean,
+        backTrace: EditorBackTrace?,
+        onResult: (Note?) -> Unit,
+    ) {
+        val request = openNoteRequestVersion
+        val revision = editorRevision
+        viewModelScope.launch(backTrace ?: kotlin.coroutines.EmptyCoroutineContext) {
+            backTrace?.mark("launch")
+            activeEditorSaves++
             try {
                 KardLeafLog.d(
                     YAML_TAG_TRACE_TAG,
@@ -2082,6 +2329,7 @@ class MainViewModel(
                         "previewLen=${note.contentPreview.length} previewHash=${note.contentPreview.hashCode()} saveHistory=$saveHistory",
                 )
                 val savedPath = repository.saveNote(note, oldFile, saveHistory)
+                backTrace?.mark("resumeMain")
                 KardLeafLog.d(YAML_TAG_TRACE_TAG, "MainViewModel.saveNote result savedPath=$savedPath oldFile=${oldFile?.path} inputTags=${note.tags}")
                 KardLeafLog.d(
                     SAVE_PATH_TRACE_TAG,
@@ -2091,7 +2339,7 @@ class MainViewModel(
                 )
                 if (savedPath.isNotEmpty()) {
                     val updatedFile = java.io.File(savedPath)
-                    val newTitle = updatedFile.nameWithoutExtension
+                    val newTitle = updatedFile.name.noteBaseName()
                     val finalNote = note.copy(file = updatedFile, title = newTitle)
                     KardLeafLog.d(
                         YAML_TAG_TRACE_TAG,
@@ -2124,15 +2372,14 @@ class MainViewModel(
                         CUSTOM_SORT_TRACE_TAG,
                         "saveNote outer savedPath=$savedPath finalFolder=$finalFolder finalPath=$finalPath oldFile=${oldFile?.path} current=${current?.file?.path} editorOpen=$editorOpen wasNewNote=$wasNewNote settings=$finalFolderSettings orderBefore=${customSortPathSummary(finalCustomOrder)}",
                     )
-                    if (current != null && current.file.path == oldFile?.path) {
-                        _currentNote.value = finalNote
-                    } else if (wasNewNote && editorOpen) {
-                        _currentNote.value = finalNote
+                    if (request == openNoteRequestVersion && editorOpen) {
+                        if (wasNewNote || current?.file?.path == oldFile?.path) _currentNote.value = finalNote
+                        _externalNoteDraft.value = null
+                        if (revision == editorRevision) {
+                            _editorDirty.value = false
+                            _externalConflict.value = null
+                        }
                     }
-                    _externalNoteDraft.value = null
-                    // 保存成功后清除未保存标记，避免自身保存触发的文件变化被误判为冲突
-                    _editorDirty.value = false
-                    _externalConflict.value = null
                     if (wasNewNote) {
                         KardLeafLog.d(
                             CUSTOM_SORT_TRACE_TAG,
@@ -2153,9 +2400,12 @@ class MainViewModel(
                             "saveNote outer skip prepend wasNewNote=false folder=${finalNote.folder} path=${finalNote.file.path}",
                         )
                     }
-                    onResult(true)
+                    onResult(finalNote)
                 } else {
-                    onResult(false)
+                    if (FolderLock.encrypted(note.folder) && repository.protectionError.value == null) {
+                        repository.protectionError.value = "加密保存失败，请检查密码和文件权限。"
+                    }
+                    onResult(null)
                 }
             } catch (e: Exception) {
                 KardLeafLog.e(
@@ -2165,7 +2415,10 @@ class MainViewModel(
                     e,
                 )
                 KardLeafLog.e("MainViewModel", "Failed to save note", e)
-                onResult(false)
+                if (FolderLock.encrypted(note.folder)) repository.protectionError.value = "加密笔记保存失败，请检查文件和存储权限。"
+                onResult(null)
+            } finally {
+                activeEditorSaves--
             }
         }
     }
@@ -2423,14 +2676,16 @@ class MainViewModel(
         _searchOptions.update { it.copy(useRegex = enabled) }
     }
 
-    fun setSearchMatchTitle(enabled: Boolean) {
+    fun setSearchMatchTitle(enabled: Boolean): Boolean {
         invalidateDashboardScrollIntent()
         _searchOptions.update { if (enabled || it.matchContent) it.copy(matchTitle = enabled) else it }
+        return _searchOptions.value.matchTitle
     }
 
-    fun setSearchMatchContent(enabled: Boolean) {
+    fun setSearchMatchContent(enabled: Boolean): Boolean {
         invalidateDashboardScrollIntent()
         _searchOptions.update { if (enabled || it.matchTitle) it.copy(matchContent = enabled) else it }
+        return _searchOptions.value.matchContent
     }
 
     fun setSearchTag(tag: String?) {
@@ -2548,39 +2803,37 @@ class MainViewModel(
 
     fun moveSelectedNotes(
         targetLabel: String,
-        selectedSnapshot: List<Note> = emptyList(),
+        onDone: (moved: Int, skipped: Int) -> Unit,
     ) {
         val selectedIds = _selectedNotes.value.toSet()
-        if (selectedIds.isEmpty()) return
-        if (selectedSnapshot.isNotEmpty()) {
-            pendingNoteUndo = PendingNoteUndo.MoveBack(
-                selectedSnapshot.map { note ->
-                    RoomNoteRepository.MovedNotePath(
-                        oldPath = note.file.path,
-                        newPath = joinPath(targetLabel, note.file.name),
-                    )
-                },
-            )
+        if (selectedIds.isEmpty() || !repository.canRead(targetLabel)) {
+            onDone(0, selectedIds.size)
+            return
         }
+        if (FolderLock.encrypted(targetLabel) && selectedIds.any { !it.isJenc() } && repository.markorPasswords.isEmpty()) {
+            markorResult.value = "移动到加密分类需要默认加密密码，请先添加密码后重试。"
+            manageMarkorPasswords()
+            return
+        }
+        pendingNoteUndo = null
         clearSelection()
 
         pendingNoteUndoJob = viewModelScope.launch {
-            val allNotesList = allNotes.first()
-            val notesToMove = allNotesList.filter { selectedIds.contains(it.file.path) }
-
-            val targetFolder = targetLabel
-
-            if (targetFolder.isNotBlank()) {
-                val current = _tempLabels.value.toMutableSet()
-                current.add(targetFolder)
-                _tempLabels.value = current
+            val moves = try {
+                val notes = allNotes.first().filter { it.file.path in selectedIds }
+                repository.moveNotesWithResult(notes, targetLabel)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                KardLeafLog.e("MainViewModel", "moveSelectedNotes failed", error)
+                emptyList()
             }
-
-            val moves = repository.moveNotesWithResult(notesToMove, targetFolder)
             if (moves.isNotEmpty()) {
+                if (targetLabel.isNotBlank()) _tempLabels.update { it + targetLabel }
                 pendingNoteUndo = PendingNoteUndo.MoveBack(moves)
-                runCatching { repository.refreshNotes() }
             }
+            onDone(moves.size, selectedIds.size - moves.size)
+            if (moves.isNotEmpty()) runCatching { repository.refreshNotes() }
         }
     }
 
@@ -2591,6 +2844,11 @@ class MainViewModel(
     ) {
         val selectedIds = _selectedNotes.value.toSet()
         if (selectedIds.isEmpty()) return
+        if ((FolderLock.encrypted(targetFolder) || selectedIds.any { it.isJenc() }) && repository.markorPasswords.isEmpty()) {
+            markorResult.value = "复制加密笔记或复制到加密分类需要默认密码，请先添加密码后重试。"
+            manageMarkorPasswords()
+            return
+        }
         clearSelection()
 
         viewModelScope.launch {
@@ -2609,10 +2867,11 @@ class MainViewModel(
             }
 
             selectedNotes.forEach { note ->
-                val sourceNote = repository.getNoteForEditor(note.file.path) ?: note
+                val sourceNote = repository.getNoteForEditor(note.file.path)
+                    ?: if (note.file.name.isJenc() || FolderLock.encrypted(normalizedTargetFolder)) return@forEach else note
                 val copyTitle = buildDuplicateNoteTitle(sourceNote.title, existingTitles)
                 existingTitles.add(copyTitle)
-                val copiedPath = joinPath(normalizedTargetFolder, "$copyTitle.md")
+                val copiedPath = joinPath(normalizedTargetFolder, copyTitle + sourceNote.file.name.noteSuffix())
                 val savedPath = repository.saveNote(
                     sourceNote.copy(
                         file = java.io.File(copiedPath),
@@ -2629,7 +2888,7 @@ class MainViewModel(
                     if (firstCopiedNote == null) {
                         firstCopiedNote = sourceNote.copy(
                             file = java.io.File(savedPath),
-                            title = java.io.File(savedPath).nameWithoutExtension,
+                            title = java.io.File(savedPath).name.noteBaseName(),
                             isArchived = false,
                             isTrashed = false,
                             deletedAt = null,
@@ -2639,6 +2898,9 @@ class MainViewModel(
                 }
             }
 
+            if (copiedCount < selectedNotes.size && FolderLock.encrypted(normalizedTargetFolder)) {
+                markorResult.value = "部分笔记未能复制到加密分类，请检查源文件、密码和存储权限。"
+            }
             if (copiedPathPairs.isNotEmpty()) {
                 appendCopiedNotesToFolderCustomOrder(
                     folder = normalizedTargetFolder,
@@ -2790,32 +3052,11 @@ class MainViewModel(
         return insertIndex
     }
 
-    fun moveNoteToPrivacy(
-        note: Note,
-        title: String? = null,
-        content: String? = null,
-        onDone: (Boolean) -> Unit = {},
-    ) {
-        viewModelScope.launch {
-            val moved = repository.moveNoteToPrivacy(note.file.path, title, content)
-            onDone(moved)
-        }
-    }
-
-    fun moveSelectedNotesToPrivacy(onDone: (Int) -> Unit = {}) {
-        val selectedIds = _selectedNotes.value.toList()
-        if (selectedIds.isEmpty()) return
-        clearSelection()
-        viewModelScope.launch {
-            onDone(repository.moveNotesToPrivacy(selectedIds))
-        }
-    }
-
-    fun undoLastNoteAction() {
+    internal fun undoLastNoteAction(undo: PendingNoteUndo) {
         val runningJob = pendingNoteUndoJob
         viewModelScope.launch {
             runningJob?.join()
-            val undo = pendingNoteUndo ?: return@launch
+            if (pendingNoteUndo !== undo) return@launch
             pendingNoteUndo = null
             pendingNoteUndoJob = null
             when (undo) {
@@ -2823,9 +3064,8 @@ class MainViewModel(
                     undo.noteIds.forEach { repository.restoreNote(it) }
                 }
                 is PendingNoteUndo.MoveBack -> {
-                    val allNotesList = allNotes.first()
                     undo.moves.forEach { move ->
-                        val movedNote = allNotesList.firstOrNull { it.file.path == move.newPath }
+                        val movedNote = repository.getCachedNote(move.newPath)
                         if (movedNote != null) {
                             repository.moveNotes(listOf(movedNote), folderFromPath(move.oldPath))
                         }
@@ -3000,69 +3240,6 @@ class MainViewModel(
 
     fun cleanupOldHistoryVersions() = editorViewModel.cleanupOldHistoryVersions()
 
-    // region 隐私空间
-    val privacyNotes = privacyViewModel.notes
-
-    internal fun hasPrivacyVault(onResult: (Boolean) -> Unit) = privacyViewModel.hasVault(onResult)
-
-    internal fun initializePrivacyVault(
-        password: String,
-        onResult: (Result<Unit>) -> Unit,
-    ) = privacyViewModel.initialize(password, onResult)
-
-    internal fun unlockPrivacyVault(
-        password: String,
-        onResult: (Result<Unit>) -> Unit,
-    ) = privacyViewModel.unlock(password, onResult)
-
-    internal fun preparePrivacyBiometricUnlock(
-        onResult: (Result<com.kangle.kardleaf.data.repository.note.NotePrivacyStore.BiometricUnlockRequest?>) -> Unit,
-    ) = privacyViewModel.prepareBiometricUnlock(onResult)
-
-    internal fun unlockPrivacyVaultWithBiometric(
-        request: com.kangle.kardleaf.data.repository.note.NotePrivacyStore.BiometricUnlockRequest,
-        onResult: (Result<Unit>) -> Unit,
-    ) = privacyViewModel.unlockWithBiometric(request, onResult)
-
-    internal fun lockPrivacyVault() = privacyViewModel.lock()
-
-    suspend fun changePrivacyVaultPassword(
-        currentPassword: String,
-        newPassword: String,
-    ): Result<Unit> = runCatching { repository.changePrivacyVaultPassword(currentPassword, newPassword) }
-
-    suspend fun removePrivacyVaultPassword(currentPassword: String): Result<Unit> =
-        runCatching { repository.removePrivacyVaultPassword(currentPassword) }
-
-    fun savePrivacyNote(
-        id: Long,
-        title: String,
-        content: String,
-        onDone: (Result<Long>) -> Unit = {},
-    ) {
-        privacyViewModel.save(id, title, content, onDone)
-    }
-
-    fun deletePrivacyNote(id: Long, onDone: (Result<Unit>) -> Unit = {}) = privacyViewModel.delete(id, onDone)
-
-    fun exportPrivacyNotes(onSuccess: (String) -> Unit, onError: (String) -> Unit) =
-        privacyViewModel.export(onSuccess, onError)
-
-    fun importPrivacyNotes(json: String, onSuccess: (Int) -> Unit, onError: (String) -> Unit) =
-        privacyViewModel.import(json, onSuccess, onError)
-    // endregion
-
-    fun exportUserDataBackup(
-        onSuccess: (String) -> Unit,
-        onError: (String) -> Unit,
-    ) = settingsViewModel.exportUserDataBackup(onSuccess, onError)
-
-    fun importUserDataBackup(
-        json: String,
-        onSuccess: () -> Unit,
-        onError: (String) -> Unit,
-    ) = settingsViewModel.importUserDataBackup(json, onSuccess, onError)
-
     fun renameLabel(
         oldPath: String,
         newPath: String,
@@ -3082,8 +3259,25 @@ class MainViewModel(
                 "rename folder vm start oldHash=${oldPath.hashCode()} newHash=${newPath.hashCode()} " +
                     "queueElapsed=${repositoryStartedAt - queuedAt}ms",
             )
-            val success = runCatching { repository.renameLabel(oldPath, newPath) }.getOrDefault(false)
+            val encrypting = FolderLock.encrypted(newPath) && !FolderLock.encrypted(oldPath)
+            if (encrypting && markorProgress.value != null) {
+                onError("请等待当前转换完成")
+                return@launch
+            }
+            if (encrypting) markorProgress.value = MarkorProgress("正在移动并加密…", newPath)
+            val success = try {
+                repository.renameLabel(oldPath, newPath) { done, total ->
+                    markorProgress.value = MarkorProgress("正在加密 · $done / $total 篇", newPath)
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                onError(if (e is IllegalStateException) e.message.orEmpty() else "文件夹重命名或移动失败")
+                return@launch
+            } finally {
+                if (encrypting) markorProgress.value = null
+            }
             if (success) {
+                _folderManagerOrderVersion.value++
                 val current = _tempLabels.value.toMutableSet()
                 val oldPrefix = "$oldPath/"
                 val renamedTempLabels =
@@ -3115,7 +3309,7 @@ class MainViewModel(
                             else -> null
                         }
                     if (newFilter != null) {
-                        _currentFilter.value = NoteFilter.Label(newFilter)
+                        setFilter(NoteFilter.Label(newFilter))
                     }
                 }
                 onSuccess()

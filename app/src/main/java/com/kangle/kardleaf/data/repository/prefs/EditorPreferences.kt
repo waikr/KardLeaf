@@ -1,5 +1,7 @@
 package com.kangle.kardleaf.data.repository.prefs
 
+import com.kangle.kardleaf.ui.editor.typography.EditorTypography
+import com.kangle.kardleaf.ui.editor.typography.TypeSetting
 import android.content.SharedPreferences
 import com.kangle.kardleaf.ui.editor.selection.TextSelectionToolbarSettings
 import com.kangle.kardleaf.data.repository.PrefsManager
@@ -55,22 +57,24 @@ internal class EditorPreferences(private val prefs: SharedPreferences) {
         prefs.getInt(KEY_AUTO_CODEMIRROR_THRESHOLD_CHARS, PrefsManager.DEFAULT_AUTO_CODEMIRROR_THRESHOLD_CHARS)
             .coerceIn(PrefsManager.MIN_AUTO_CODEMIRROR_THRESHOLD_CHARS, PrefsManager.MAX_AUTO_CODEMIRROR_THRESHOLD_CHARS)
 
-    fun saveFontSizeSp(value: Float) = saveFloat(KEY_FONT_SIZE_SP, value, PrefsManager.MIN_EDITOR_FONT_SIZE_SP, PrefsManager.MAX_EDITOR_FONT_SIZE_SP)
-    fun getFontSizeSp(): Float = getFloat(KEY_FONT_SIZE_SP, PrefsManager.DEFAULT_EDITOR_FONT_SIZE_SP, PrefsManager.MIN_EDITOR_FONT_SIZE_SP, PrefsManager.MAX_EDITOR_FONT_SIZE_SP)
-    fun saveLineHeightMultiplier(value: Float) = saveFloat(KEY_LINE_HEIGHT_MULTIPLIER, value, PrefsManager.MIN_EDITOR_LINE_HEIGHT_MULTIPLIER, PrefsManager.MAX_EDITOR_LINE_HEIGHT_MULTIPLIER)
-    fun getLineHeightMultiplier(): Float = getFloat(KEY_LINE_HEIGHT_MULTIPLIER, PrefsManager.DEFAULT_EDITOR_LINE_HEIGHT_MULTIPLIER, PrefsManager.MIN_EDITOR_LINE_HEIGHT_MULTIPLIER, PrefsManager.MAX_EDITOR_LINE_HEIGHT_MULTIPLIER)
-    fun saveLetterSpacingSp(value: Float) = saveFloat(KEY_LETTER_SPACING_SP, value, PrefsManager.MIN_EDITOR_LETTER_SPACING_SP, PrefsManager.MAX_EDITOR_LETTER_SPACING_SP)
-    fun getLetterSpacingSp(): Float = getFloat(KEY_LETTER_SPACING_SP, PrefsManager.DEFAULT_EDITOR_LETTER_SPACING_SP, PrefsManager.MIN_EDITOR_LETTER_SPACING_SP, PrefsManager.MAX_EDITOR_LETTER_SPACING_SP)
-    fun saveParagraphSpacingDp(value: Float) = saveFloat(KEY_PARAGRAPH_SPACING_DP, value, PrefsManager.MIN_EDITOR_PARAGRAPH_SPACING_DP, PrefsManager.MAX_EDITOR_PARAGRAPH_SPACING_DP)
-    fun getParagraphSpacingDp(): Float = getFloat(KEY_PARAGRAPH_SPACING_DP, PrefsManager.DEFAULT_EDITOR_PARAGRAPH_SPACING_DP, PrefsManager.MIN_EDITOR_PARAGRAPH_SPACING_DP, PrefsManager.MAX_EDITOR_PARAGRAPH_SPACING_DP)
+    fun typography() = EditorTypography.from(prefs.all)
 
-    fun saveFontFamily(fontFamily: String) {
-        prefs.edit().putString(KEY_FONT_FAMILY, fontFamily.trim().ifBlank { PrefsManager.DEFAULT_EDITOR_FONT_FAMILY }).apply()
+    fun saveTypography(config: EditorTypography) {
+        val edit = prefs.edit().putString(EditorTypography.FAMILY_KEY, config.family.trim().ifBlank { "system" })
+        TypeSetting.entries.forEach { edit.putFloat(it.key, it.normalize(it.get(config))) }
+        edit.apply()
     }
 
-    fun getFontFamily(): String =
-        prefs.getString(KEY_FONT_FAMILY, PrefsManager.DEFAULT_EDITOR_FONT_FAMILY)?.takeIf { it.isNotBlank() }
-            ?: PrefsManager.DEFAULT_EDITOR_FONT_FAMILY
+    fun observeTypography(onChange: (EditorTypography) -> Unit): () -> Unit {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == EditorTypography.FAMILY_KEY || TypeSetting.entries.any { it.key == key }) {
+                onChange(typography())
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onChange(typography())
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     fun saveBottomToolbarAlwaysVisible(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_BOTTOM_TOOLBAR_ALWAYS_VISIBLE, enabled).apply()
@@ -219,23 +223,11 @@ internal class EditorPreferences(private val prefs: SharedPreferences) {
         }.apply()
     }
 
-    private fun saveFloat(key: String, value: Float, min: Float, max: Float) {
-        prefs.edit().putFloat(key, value.coerceIn(min, max)).apply()
-    }
-
-    private fun getFloat(key: String, default: Float, min: Float, max: Float): Float =
-        prefs.getFloat(key, default).coerceIn(min, max)
-
     private companion object {
         const val KEY_KERNEL = "editor_kernel"
         const val KEY_CODEMIRROR_LIVE_PREVIEW_ENABLED = "codemirror_live_preview_enabled"
         const val KEY_EDITING_IMAGE_PREVIEW_ENABLED = "editing_image_preview_enabled"
         const val KEY_AUTO_CODEMIRROR_THRESHOLD_CHARS = "auto_codemirror_threshold_chars"
-        const val KEY_FONT_SIZE_SP = "editor_font_size_sp"
-        const val KEY_LINE_HEIGHT_MULTIPLIER = "editor_line_height_multiplier"
-        const val KEY_LETTER_SPACING_SP = "editor_letter_spacing_sp"
-        const val KEY_PARAGRAPH_SPACING_DP = "editor_paragraph_spacing_dp"
-        const val KEY_FONT_FAMILY = "editor_font_family"
         const val KEY_BOTTOM_TOOLBAR_ALWAYS_VISIBLE = "editor_bottom_toolbar_always_visible"
         const val KEY_TOP_TOOLBAR_ITEM_ORDER = "editor_top_toolbar_item_order"
         const val KEY_TOP_TOOLBAR_MORE_ITEMS = "editor_top_toolbar_more_items"
@@ -253,14 +245,12 @@ internal class EditorPreferences(private val prefs: SharedPreferences) {
             PrefsManager.EditorTopToolbarItemId.OUTLINE,
             PrefsManager.EditorTopToolbarItemId.REMARKS,
             PrefsManager.EditorTopToolbarItemId.HISTORY,
-            PrefsManager.EditorTopToolbarItemId.PRIVACY,
             PrefsManager.EditorTopToolbarItemId.ARCHIVE,
             PrefsManager.EditorTopToolbarItemId.DELETE,
             PrefsManager.EditorTopToolbarItemId.MORE,
         )
         val PREVIOUS_DEFAULT_MORE_ITEMS = setOf(
             PrefsManager.EditorTopToolbarItemId.HISTORY,
-            PrefsManager.EditorTopToolbarItemId.PRIVACY,
             PrefsManager.EditorTopToolbarItemId.ARCHIVE,
             PrefsManager.EditorTopToolbarItemId.DELETE,
         )

@@ -155,6 +155,7 @@ export interface EditorThemeConfig {
   fontSize?: number;
   lineHeight?: number;
   letterSpacing?: number;
+  lineSpacing?: number;
   paragraphSpacing?: number;
   /** 颜色配置 */
   colors?: {

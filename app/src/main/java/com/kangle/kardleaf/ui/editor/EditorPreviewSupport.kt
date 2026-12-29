@@ -1,5 +1,9 @@
 package com.kangle.kardleaf.ui.editor
 
+import androidx.compose.ui.graphics.toArgb
+import com.kangle.kardleaf.ui.editor.typography.ResolvedTypography
+import com.kangle.kardleaf.ui.editor.typography.ParagraphSpacing
+import com.kangle.kardleaf.ui.editor.typography.applyTypography
 import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,13 +40,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.kangle.kardleaf.data.repository.PrefsManager
 import com.kangle.kardleaf.data.utils.KardLeafLog
 import com.kangle.kardleaf.ui.editor.api.EditorFastScrollMetrics
@@ -243,11 +242,7 @@ internal fun LargePlainTextPreview(
     onUserInteraction: () -> Unit = {},
     onFastScrollSourceScrolled: () -> Unit = {},
     onFirstContentLaidOut: () -> Unit = {},
-    contentTextSizeSp: Float = 16f,
-    contentLineHeightMultiplier: Float = 1.55f,
-    contentLetterSpacingSp: Float = 0f,
-    contentParagraphSpacingDp: Float = 8f,
-    contentFontFamily: String = "system",
+    typography: ResolvedTypography,
 ) {
     val chunkCount = largePlainTextPreviewChunkCount(content.length)
     val searchHighlightColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
@@ -347,54 +342,33 @@ internal fun LargePlainTextPreview(
             val chunkText = content.substring(start, end)
             val highlightStart = maxOf(searchCurrentStart, start)
             val highlightEnd = minOf(searchCurrentEnd, end)
-            val chunkDisplayText: AnnotatedString = if (
-                searchCurrentStart >= 0 &&
-                searchCurrentEnd > searchCurrentStart &&
-                highlightStart < highlightEnd
-            ) {
-                buildAnnotatedString {
-                    append(chunkText)
-                    addStyle(
-                        style = SpanStyle(background = searchHighlightColor),
-                        start = highlightStart - start,
-                        end = highlightEnd - start,
-                    )
+            val color = MaterialTheme.colorScheme.onBackground.toArgb()
+            val display = remember(chunkText, typography, highlightStart, highlightEnd, searchHighlightColor) {
+                android.text.SpannableString(chunkText).apply {
+                    ParagraphSpacing().configure(this, typography)
+                    if (searchCurrentStart >= 0 && highlightStart < highlightEnd) {
+                        setSpan(android.text.style.BackgroundColorSpan(searchHighlightColor.toArgb()),
+                            highlightStart - start, highlightEnd - start, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
                 }
-            } else {
-                AnnotatedString(chunkText)
             }
-            Text(
-                text = chunkDisplayText,
-                style = MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = contentTextSizeSp.sp,
-                    lineHeight = (contentTextSizeSp * contentLineHeightMultiplier).sp,
-                    letterSpacing = contentLetterSpacingSp.sp,
-                    fontFamily = editorComposeFontFamily(contentFontFamily),
+            androidx.compose.ui.viewinterop.AndroidView(
+                factory = { android.widget.TextView(it).apply { setHorizontallyScrolling(false) } },
+                update = {
+                    it.applyTypography(typography)
+                    it.setTextColor(color)
+                    if (it.tag !== display) {
+                        it.setText(display, android.widget.TextView.BufferType.SPANNABLE)
+                        it.tag = display
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().then(
+                    if (index == 0) Modifier.onGloballyPositioned { onFirstContentLaidOut() } else Modifier,
                 ),
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (index == 0) {
-                            Modifier.onGloballyPositioned { onFirstContentLaidOut() }
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .padding(horizontal = 16.dp, vertical = (contentParagraphSpacingDp / 4f).dp),
             )
         }
     }
 }
-
-internal fun editorComposeFontFamily(fontFamily: String): FontFamily? =
-    when (fontFamily.trim().lowercase(Locale.ROOT)) {
-        "", "system" -> null
-        "sans-serif" -> FontFamily.SansSerif
-        "serif" -> FontFamily.Serif
-        "monospace" -> FontFamily.Monospace
-        else -> null
-    }
 
 internal fun largePlainTextPreviewChunkCount(textLength: Int): Int =
     if (textLength <= 0) 0 else ((textLength - 1) / PREVIEW_CHUNK_CHARS) + 1

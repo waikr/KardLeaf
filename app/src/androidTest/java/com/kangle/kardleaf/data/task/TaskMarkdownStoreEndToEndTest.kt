@@ -133,7 +133,7 @@ class TaskMarkdownStoreEndToEndTest {
 
         context.contentResolver.call(
             Uri.parse("content://${TaskTestDocumentsProvider.AUTHORITY}"),
-            "testFailNextChildQuery",
+            "testFailNextMetadataScan",
             null,
             null,
         )

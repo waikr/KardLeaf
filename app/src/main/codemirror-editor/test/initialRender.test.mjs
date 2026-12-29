@@ -218,7 +218,7 @@ test('live preview inherits the ordinary preview font, size, spacing and English
     for (const [fontFamily, fontSize, lineHeight, letterSpacing] of [
       ['system', 16, 1.55, 0], ['system', 20, 1.9, 1.2], ['serif', 18, 1.7, -0.3],
     ]) {
-      const values = { safeFontFamily: fontFamily === 'system' ? 'sans-serif' : `"${fontFamily}"`,
+      const values = { fontFace: '', safeFontFamily: fontFamily === 'system' ? 'sans-serif' : fontFamily,
         safeFontSize: fontSize, safeLineHeight: lineHeight, safeLetterSpacing: letterSpacing,
         safeParagraphSpacing: 8, '(safeParagraphSpacing / 2f)': 4 };
       const css = template.replace(/\$\{([^}]+)\}|\$(\w+)/g, (_, expression, name) => {
@@ -356,4 +356,104 @@ test('initial selection inside a block keeps its source hidden until explicit ed
       assert.equal(editingText.includes(sourceLine), true, `${body}\nRendered while editing: ${editingText}`);
     } finally { await page.close(); }
   }
+});
+
+for (const livePreview of [true, false]) {
+  test('typography reflows wrapped lines and separates hard breaks, live=' + livePreview, async () => {
+    const body = '中英文，ij123👩‍💻é'.repeat(12) + '\nnext';
+    const page = await openEditor(body, { livePreview });
+    try {
+      await ready(page);
+      const measure = (paragraphSpacing, lineSpacing = 0, fontSize = 16) =>
+        page.evaluate(async style => {
+          window.KardLeafEditor.setTypography(style.fontSize, style);
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const [line, next] = document.querySelectorAll('.cm-line');
+          const css = getComputedStyle(line);
+          return { height: line.offsetHeight, gap: next.offsetTop - line.offsetTop,
+            size: parseFloat(css.fontSize), spacing: parseFloat(css.lineHeight),
+            family: css.fontFamily, right: line.getBoundingClientRect().right };
+        }, { fontSize, lineSpacing, paragraphSpacing, fontFamily: 'serif', letterSpacing: -0.5, lineHeight: 1.6 });
+      const before = await measure(0);
+      const after = await measure(18);
+      assert.equal(after.gap - before.gap, 18);
+      assert.equal(after.family.split(',')[0], 'serif');
+      const extra = await measure(18, 7);
+      assert.ok(Math.abs(extra.spacing - before.spacing - 7) < 0.1);
+      assert.ok(extra.height - after.height > 7);
+      assert.equal((await measure(0, 0, 42)).size, 42);
+      assert.equal(await page.evaluate(() => window.KardLeafEditor.getText()), body);
+      assert.equal(await page.evaluate(() => window.KardLeafEditor.undo()), 'empty');
+    } finally { await page.close(); }
+  });
+}
+
+test('wrap thresholds, rapid settings, viewport changes and undo remain independent', async () => {
+  const body = '测'.repeat(70) + '\nhttps://example.org/' + 'ab'.repeat(600) +
+    '\n# 标题\n- Markdown **Bold** _italic_\n> 👩‍💻 é １２３，。！？\n' + '正文 English 42\n'.repeat(400);
+  const page = await openEditor(body, { livePreview: true });
+  try {
+    await ready(page);
+    await page.evaluate(() => window.KardLeafEditor.replaceRangeFromAndroid(0, 0, '测', 1, 1));
+    for (const [width, height, size, spacing, dark] of [
+      [320, 640, 12, -1, false], [412, 800, 16, 0, true], [900, 600, 30, 3, false],
+      [640, 320, 36, -1.5, true], [300, 420, 50, 5, true],
+    ]) {
+      await page.setViewportSize({ width, height });
+      const result = await page.evaluate(async ({ size, spacing, dark }) => {
+        const api = window.KardLeafEditor;
+        api.setDarkMode(dark);
+        for (let i = 0; i < 8; ++i) {
+          api.setTypography(size + (7 - i), { letterSpacing: spacing, lineHeight: 1 + i / 5,
+            fontFamily: i % 2 ? 'monospace' : 'serif', paragraphSpacing: i * 2, lineSpacing: i });
+        }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const line = document.querySelector('.cm-line');
+        const style = getComputedStyle(line);
+        const rect = line.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(line);
+        const rows = [...range.getClientRects()];
+        const scroller = document.querySelector('.cm-scroller');
+        return { font: parseFloat(style.fontSize), letter: style.letterSpacing === 'normal' ? 0 : parseFloat(style.letterSpacing),
+          left: rect.left, right: innerWidth - rect.right, rows: rows.length,
+          offset: scroller.scrollLeft, outside: rows.filter(r => r.left < 0 || r.right > innerWidth).length };
+      }, { size, spacing, dark });
+      assert.equal(result.font, size);
+      assert.equal(result.letter, spacing);
+      assert.equal(result.offset, 0);
+      assert.ok(result.rows > 1);
+      assert.equal(result.outside, 0);
+      assert.ok(result.left >= 15 && result.right >= 15);
+    }
+    await page.evaluate(() => window.KardLeafEditor.setTypography(16, { letterSpacing: 0, lineHeight: 1.55 }));
+    const threshold = await page.evaluate(() => {
+      const line = document.querySelector('.cm-line');
+      const range = document.createRange();
+      range.setStart(line.firstChild, 0);
+      range.setEnd(line.firstChild, 18);
+      return Math.ceil(range.getBoundingClientRect().width + innerWidth - line.clientWidth);
+    });
+    const lengths = [];
+    for (const delta of [-2, 0, 2]) {
+      await page.setViewportSize({ width: threshold + delta, height: 640 });
+      lengths.push(await page.evaluate(() => {
+        const text = document.querySelector('.cm-line').firstChild;
+        const range = document.createRange();
+        let first = 0;
+        for (let i = 0; i < text.length; i++) {
+          range.setStart(text, i); range.setEnd(text, i + 1);
+          const rect = range.getBoundingClientRect();
+          if (!i) first = rect.top;
+          if (rect.top > first + 1) return i;
+        }
+        return text.length;
+      }));
+    }
+    assert.ok(lengths[0] < lengths[2], JSON.stringify(lengths));
+    assert.equal(await page.evaluate(() => window.KardLeafEditor.undo()), 'ok');
+    assert.equal(await page.evaluate(() => window.KardLeafEditor.getText()), body);
+    assert.equal(await page.evaluate(() => window.KardLeafEditor.redo()), 'ok');
+    assert.equal(await page.evaluate(() => window.KardLeafEditor.getText()), '测' + body);
+  } finally { await page.close(); }
 });

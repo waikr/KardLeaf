@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui.editor
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import com.kangle.kardleaf.data.model.Note
 import com.kangle.kardleaf.data.utils.KardLeafContentLimits
 import com.kangle.kardleaf.data.utils.NoteFormatUtils
@@ -254,7 +255,7 @@ internal fun buildNoteSidePanelProperties(
         title.trim().takeIf { it.isNotBlank() }?.let { value ->
             add(NoteFormatUtils.FrontMatterProperty(key = "title", values = listOf(value)))
         }
-        currentNote.file.path.trim().takeIf { it.isNotBlank() }?.let { value ->
+        FolderLock.displayPath(currentNote.file.path.trim()).takeIf { it.isNotBlank() }?.let { value ->
             add(NoteFormatUtils.FrontMatterProperty(key = "path", values = listOf(value)))
         }
         add(
@@ -296,6 +297,7 @@ internal data class MindMapNode(
 internal data class MindMapDocument(
     val content: String,
     val nodes: List<MindMapNode>,
+    val hasUnclosedFence: Boolean = false,
 ) {
     val root: MindMapNode
         get() = nodes.first()
@@ -366,7 +368,9 @@ private fun parseMindMapDocument(content: String): MindMapParseResult {
         val trimmedStart = line.trimStart()
         val fenceRun = trimmedStart.takeWhile { it == '`' || it == '~' }
         if (fenceCharacter != null) {
-            if (fenceRun.length >= fenceLength && fenceRun.all { it == fenceCharacter }) {
+            if (fenceRun.length >= fenceLength && fenceRun.all { it == fenceCharacter } &&
+                trimmedStart.drop(fenceRun.length).isBlank()
+            ) {
                 fenceCharacter = null
                 fenceLength = 0
             }
@@ -449,7 +453,7 @@ private fun parseMindMapDocument(content: String): MindMapParseResult {
     if (nodes.isEmpty()) {
         return MindMapParseResult(error = "当前笔记没有检测到思维导图结构。第一条结构节点必须是 # 根节点。")
     }
-    return MindMapParseResult(document = MindMapDocument(content, nodes))
+    return MindMapParseResult(document = MindMapDocument(content, nodes, hasUnclosedFence = fenceCharacter != null))
 }
 
 private fun sanitizeMindMapTitle(title: String): String =
@@ -481,8 +485,9 @@ private fun insertMindMapNode(
     depth: Int,
     title: String,
     contextTitle: String,
-): MindMapEditResult {
+): MindMapEditResult? {
     val content = document.content
+    if (document.hasUnclosedFence && insertAt == content.length) return null
     val eol = mindMapEol(content)
     val prefix = if (insertAt > 0 && content[insertAt - 1] != '\n' && content[insertAt - 1] != '\r') eol else ""
     val suffix = if (insertAt >= content.length || (content[insertAt] != '\n' && content[insertAt] != '\r')) eol else ""
@@ -586,6 +591,7 @@ internal fun moveMindMapSubtree(
         blockEnd = otherEnd
         movingBlockIsFirst = true
     }
+    if (document.hasUnclosedFence && blockEnd == document.content.length) return null
     val firstBlock = document.content.substring(blockStart, blockMid)
     val secondBlock = document.content.substring(blockMid, blockEnd)
     val eol = mindMapEol(document.content)
@@ -669,6 +675,10 @@ private fun moveMindMapSubtreeBlock(
     if (parentIndex in movingIndex until movingSubtreeEnd) return null
     val blockStart = moving.sourceOffset
     val blockEnd = nodes.getOrNull(movingSubtreeEnd)?.sourceOffset ?: document.content.length
+    // Never append inside an open fence or move it in front of other nodes.
+    if (document.hasUnclosedFence && (blockEnd == document.content.length) != (targetOffset == document.content.length)) {
+        return null
+    }
     if (moving.parentIndex == parentIndex && (targetOffset == blockStart || targetOffset == blockEnd)) return null
     val originalBlock = document.content.substring(blockStart, blockEnd)
     val depthDelta = parent.depth + 1 - moving.depth

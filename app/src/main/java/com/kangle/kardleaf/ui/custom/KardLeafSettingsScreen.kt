@@ -1,5 +1,8 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.ui.editor.typography.EditorTypography
+import com.kangle.kardleaf.data.repository.FolderLock
+import com.kangle.kardleaf.data.repository.FolderPin
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -32,8 +35,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,6 +62,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -86,8 +92,13 @@ import com.kangle.kardleaf.data.ai.KardLeafAiPreferences
 import com.kangle.kardleaf.data.ai.KardLeafAiProvider
 import com.kangle.kardleaf.data.repository.PrefsManager
 import com.kangle.kardleaf.data.repository.VaultInfo
+import com.kangle.kardleaf.data.templates.DEFAULT_TEMPLATE_DATE_FORMAT
+import com.kangle.kardleaf.data.templates.DEFAULT_TEMPLATE_FOLDER
+import com.kangle.kardleaf.data.templates.DEFAULT_TEMPLATE_TIME_FORMAT
+import com.kangle.kardleaf.data.templates.TemplateRenderer
+import com.kangle.kardleaf.data.templates.TemplateSettings
+import com.kangle.kardleaf.data.templates.TemplateStore
 import com.kangle.kardleaf.data.utils.KardLeafLog
-import com.kangle.kardleaf.data.sync.WebDavCloudSyncManager
 import com.kangle.kardleaf.data.task.TaskReminderScheduler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -103,6 +114,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -152,26 +164,12 @@ private fun parseGitChangedFileDetails(raw: String): List<GitChangedFileDetail> 
         )
     }.toList().sortedByDescending { it.modifiedMs }
 
-@Composable
-private fun CloudSyncTabRow(selectedPage: String, onPageSelected: (String) -> Unit) {
-    TabRow(selectedTabIndex = if (selectedPage == "s3") 1 else 0) {
-        Tab(
-            selected = selectedPage == "webDav",
-            onClick = { onPageSelected("webDav") },
-            text = { Text("WebDAV") },
-        )
-        Tab(
-            selected = selectedPage == "s3",
-            onClick = { onPageSelected("s3") },
-            text = { Text("S3") },
-        )
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalAnimationApi::class)
 @Composable
 fun KardLeafSettingsScreen(
     onBack: () -> Unit,
+    onManagePrivacy: () -> Unit,
+    onManageEncryption: () -> Unit,
     vaults: List<VaultInfo> = emptyList(),
     currentVault: VaultInfo? = null,
     onAddVault: () -> Unit = {},
@@ -181,8 +179,8 @@ fun KardLeafSettingsScreen(
     onSelectTaskFolder: () -> Unit = {},
     onSettingsChanged: () -> Unit,
     onRestartNeeded: () -> Unit = {},
-    onExportUserData: () -> Unit = {},
-    onImportUserData: () -> Unit = {},
+    onExportVault: () -> Unit = {},
+    onImportVault: (Uri) -> Unit = {},
     onSelectImageFolder: ((Uri) -> Unit) -> Unit = {},
     onSelectBackupDir: ((Uri) -> Unit) -> Unit = {},
     onLoadHistoryCleanupPreview: suspend (Int) -> List<HistoryCleanupPreview> = { emptyList() },
@@ -190,10 +188,9 @@ fun KardLeafSettingsScreen(
     onLoadHistoryNoteSummaries: suspend () -> List<NoteRecordSummary> = { emptyList() },
     onOpenRecordNote: (String) -> Unit = {},
     onCleanupHistory: () -> Unit = {},
-    onWebDavVaultChanged: (List<String>) -> Unit = {},
-    s3SyncManager: com.kangle.kardleaf.data.sync.S3CloudSyncManager? = null,
-    onSetPrivacyPassword: suspend (String?, String) -> Result<Unit> = { _, _ -> Result.failure(IllegalStateException("隐私仓库不可用")) },
-    onRemovePrivacyPassword: suspend (String) -> Result<Unit> = { Result.failure(IllegalStateException("隐私仓库不可用")) },
+    syncController: com.kangle.kardleaf.data.sync.SyncController? = null,
+    startWithCloudSync: Boolean = false,
+    onVaultsImported: () -> Unit = {},
     labels: List<String> = emptyList(),
 ) {
     val context = LocalContext.current
@@ -210,8 +207,8 @@ fun KardLeafSettingsScreen(
     var aiConnectionTesting by remember { mutableStateOf(false) }
     var aiConnectionMessage by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    var settingsPage by remember { mutableStateOf("main") }
-    var settingsDialog by remember { mutableStateOf<String?>(null) }
+    var settingsPage by remember { mutableStateOf(if (startWithCloudSync) "sync" else "main") }
+    var settingsDialog by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     var settingsSearchQuery by remember { mutableStateOf("") }
     val mainScrollState = rememberScrollState()
     val detailScrollState = rememberScrollState()
@@ -222,11 +219,15 @@ fun KardLeafSettingsScreen(
     var savedMainScrollValue by remember { mutableStateOf(0) }
     var settingsSearchOriginPage by remember { mutableStateOf("main") }
 
+    var localBackup by remember { mutableStateOf(false) }
     fun openSettingsPage(page: String) {
         if (settingsPage == "main") {
             savedMainScrollValue = mainScrollState.value
         }
-        settingsPage = page
+        if (page in listOf("sync", "webDav", "localBackup", "autoBackup")) {
+            localBackup = page == "localBackup" || page == "autoBackup"
+        }
+        settingsPage = if (page == "webDav" || page == "localBackup") "sync" else page
     }
 
     fun returnToSettingsMain() {
@@ -248,6 +249,7 @@ fun KardLeafSettingsScreen(
                 settingsSearchQuery = ""
                 settingsPage = settingsSearchOriginPage
             }
+            "autoBackup" -> settingsPage = "sync"
             "quickTexts", "customFunctions" -> settingsPage = "toolbar"
             else -> returnToSettingsMain()
         }
@@ -296,12 +298,6 @@ fun KardLeafSettingsScreen(
     var autoCodeMirrorThresholdText by remember { mutableStateOf(prefsManager.getAutoCodeMirrorThresholdChars().toString()) }
     var codeMirrorLivePreviewEnabled by remember { mutableStateOf(prefsManager.isCodeMirrorLivePreviewEnabled()) }
     var editingImagePreviewEnabled by remember { mutableStateOf(prefsManager.isEditingImagePreviewEnabled()) }
-    var editorFontSizeSp by remember { mutableStateOf(prefsManager.getEditorFontSizeSp()) }
-    var editorLineHeightMultiplier by remember { mutableStateOf(prefsManager.getEditorLineHeightMultiplier()) }
-    var editorLetterSpacingSp by remember { mutableStateOf(prefsManager.getEditorLetterSpacingSp()) }
-    var editorParagraphSpacingDp by remember { mutableStateOf(prefsManager.getEditorParagraphSpacingDp()) }
-    var editorFontFamily by remember { mutableStateOf(prefsManager.getEditorFontFamily()) }
-    var customEditorFontFamilyText by remember { mutableStateOf(editorFontFamily.takeUnless { it in EditorBuiltinFontFamilies.map { item -> item.value } }.orEmpty()) }
     var appLanguage by remember { mutableStateOf(prefsManager.getAppLanguage()) }
     val settingsEnglish = appLanguage == "en"
     var editorBottomToolbarAlwaysVisible by remember { mutableStateOf(prefsManager.isEditorBottomToolbarAlwaysVisible()) }
@@ -363,6 +359,7 @@ fun KardLeafSettingsScreen(
     var restoreLastFilter by remember { mutableStateOf(prefsManager.isRestoreLastFilterEnabled()) }
     var defaultStartLabel by remember { mutableStateOf(prefsManager.getDefaultStartLabel()) }
     var showLabelPicker by remember { mutableStateOf(false) }
+    var showSyncLog by remember { mutableStateOf(false) }
     var showHistorySettingsMenu by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
     var showWebDavWarningDialog by remember { mutableStateOf(false) }
@@ -441,9 +438,10 @@ fun KardLeafSettingsScreen(
         SettingsSearchItem(Icons.Outlined.Code, settingsText(settingsEnglish, "编辑器内核", "Editor engine"), "编辑器 / Editor", "编辑器内核 editor engine beta codemirror", { settingsDialog = "editorKernel" }),
         SettingsSearchItem(settingsTopToolbarIcon, settingsText(settingsEnglish, "顶部工具栏", "Top toolbar"), "编辑器 / Editor", "顶部工具栏 top toolbar", { openEditorTopToolbarSettings() }),
         SettingsSearchItem(settingsBottomToolbarIcon, settingsText(settingsEnglish, "底部工具栏", "Bottom toolbar"), "编辑器 / Editor", "底部工具栏 bottom toolbar", { openSettingsPage("toolbar") }),
-        SettingsSearchItem(Icons.Outlined.FontDownload, settingsText(settingsEnglish, "字体", "Font"), "编辑器 / Editor", "字体 font 字号 typography", { settingsDialog = "editorTypography" }),
+        SettingsSearchItem(templateToolbarIcon, settingsText(settingsEnglish, "模板", "Templates"), "编辑器 / Editor", "模板 templates date time folder", { openSettingsPage("templates") }),
+        SettingsSearchItem(Icons.Outlined.FontDownload, settingsText(settingsEnglish, "字体与排版", "Font and typography"), "编辑器 / Editor", "字体 font 字号 typography", { openSettingsPage("editorTypography") }),
         SettingsSearchItem(Icons.Outlined.MoreHoriz, settingsText(settingsEnglish, "更多", "More"), "编辑器 / Editor", "编辑器更多 editor more", { openSettingsPage("editorMore") }),
-        SettingsSearchItem(Icons.Outlined.Cloud, settingsText(settingsEnglish, "云同步", "Cloud sync"), "数据与安全 / Data & security", "云同步 cloud sync WebDAV S3 OSS Obsidian Remotely Save 密钥 Bucket Prefix 冲突", { openSettingsPage("webDav") }),
+        SettingsSearchItem(Icons.Outlined.Cloud, settingsText(settingsEnglish, "同步", "Sync"), "数据与安全 / Data & security", "云同步 cloud sync WebDAV S3 OSS Sync Engine 镜像 Snackbar 密钥 Bucket Prefix 冲突", { openSettingsPage("sync") }),
         SettingsSearchItem(Icons.Outlined.History, settingsText(settingsEnglish, "历史版本", "Version history"), "数据与安全 / Data & security", "历史版本 version history", { openSettingsPage("history") }),
         SettingsSearchItem(Icons.Outlined.Description, settingsText(settingsEnglish, "备注", "Remarks"), "数据与安全 / Data & security", "备注 remarks note", { openSettingsPage("remarkRecords") }),
         SettingsSearchItem(Icons.Outlined.Lock, settingsText(settingsEnglish, "安全", "Security"), "数据与安全 / Data & security", "安全 security 密码 password", { openSettingsPage("security") }),
@@ -482,11 +480,12 @@ fun KardLeafSettingsScreen(
         pageSearchItem(settingsEditorBottomToolbarIcon, "编辑底部工具栏常驻", "编辑器 / Editor", "编辑底部工具栏 常驻", "editorMore"),
         pageSearchItem(Icons.Outlined.Visibility, "CodeMirror 实时预览", "编辑器 / Editor", "CodeMirror 实时预览 markdown", "editorMore"),
         pageSearchItem(Icons.Outlined.Image, "编辑状态图片预览", "编辑器 / Editor", "编辑状态 图片预览", "editorMore"),
-        dialogSearchItem(Icons.Outlined.FontDownload, "字体大小", "编辑器 / Editor", "字体大小 font size", "editorTypography"),
-        dialogSearchItem(Icons.Outlined.FormatLineSpacing, "行高", "编辑器 / Editor", "行高 line height", "editorTypography"),
-        dialogSearchItem(Icons.Outlined.FormatLineSpacing, "字间距", "编辑器 / Editor", "字间距 letter spacing", "editorTypography"),
-        dialogSearchItem(Icons.Outlined.FormatLineSpacing, "段落间距", "编辑器 / Editor", "段落间距 paragraph spacing", "editorTypography"),
-        dialogSearchItem(Icons.Outlined.FontDownload, "字体样式", "编辑器 / Editor", "字体样式 font family 自定义字体", "editorTypography"),
+        pageSearchItem(Icons.Outlined.FontDownload, "字体大小", "编辑器 / Editor", "字体大小 font size", "editorTypography"),
+        pageSearchItem(Icons.Outlined.FormatLineSpacing, "行高", "编辑器 / Editor", "行高 line height", "editorTypography"),
+        pageSearchItem(Icons.Outlined.FormatLineSpacing, "字间距", "编辑器 / Editor", "字间距 letter spacing", "editorTypography"),
+        pageSearchItem(Icons.Outlined.FormatLineSpacing, "行间距", "编辑器 / Editor", "行间距 line spacing", "editorTypography"),
+        pageSearchItem(Icons.Outlined.FormatLineSpacing, "段落间距", "编辑器 / Editor", "段落间距 paragraph spacing", "editorTypography"),
+        pageSearchItem(Icons.Outlined.FontDownload, "字体样式", "编辑器 / Editor", "字体样式 font family 自定义字体", "editorTypography"),
         pageSearchItem(settingsTopToolbarIcon, "顶部工具栏功能项", "编辑器 / Editor", "顶部工具栏 顶部展示 更多选项 隐藏", "editorTopToolbar"),
         pageSearchItem(settingsBottomToolbarIcon, "底部工具栏功能项", "编辑器 / Editor", "底部工具栏 排列", "toolbar"),
         pageSearchItem(Icons.Outlined.TextFields, "管理快捷文本", "编辑器 / Editor", "快捷文本 自定义符号 底部工具栏", "quickTexts"),
@@ -498,15 +497,18 @@ fun KardLeafSettingsScreen(
         pageSearchItem(Icons.Outlined.Sort, "回收站排序", "数据与安全 / Data & security", "回收站排序 文件名 删除时间", "trash"),
         dialogSearchItem(Icons.Outlined.DeleteSweep, "自动清理回收站", "数据与安全 / Data & security", "自动清理回收站 自动清理时间", "trashAutoClean"),
         pageSearchItem(Icons.Outlined.Cloud, "云同步", "数据与安全 / Data & security", "云同步 cloud sync WebDAV S3 服务器 用户名 密码 远程文件夹 Bucket Prefix 冲突", "webDav"),
+        pageSearchItem(Icons.Outlined.Cloud, "从云端导入", "数据与安全 / Data & security", "多库同步 多个笔记库 自动同步 保存并查找云端笔记库", "webDav"),
         pageSearchItem(Icons.Outlined.Refresh, "实时同步", "数据与安全 / Data & security", "实时同步 检查间隔 轮询", "webDav"),
         pageSearchItem(Icons.Outlined.SwapVert, "同步预览", "数据与安全 / Data & security", "同步预览 冲突 本地 远端", "webDav"),
-        pageSearchItem(Icons.Outlined.Search, "测试远端检查", "数据与安全 / Data & security", "测试远端检查 同步记录", "webDav"),
-        dialogSearchItem(Icons.Outlined.Backup, "数据备份", "数据与安全 / Data & security", "数据备份 导出 导入 JSON", "backup"),
+        pageSearchItem(Icons.Outlined.Search, "保存并查找云端笔记库", "数据与安全 / Data & security", "测试连接 同步记录", "webDav"),
+        pageSearchItem(Icons.Outlined.Backup, "本地备份", "数据与安全 / Data & security", "导入数据 导出数据 整个笔记库 文件夹 设备配置 JSON", "localBackup"),
         pageSearchItem(Icons.Outlined.Schedule, "自动备份", "数据与安全 / Data & security", "自动备份 备份目录 每天 周期", "autoBackup"),
         pageSearchItem(Icons.Outlined.Notifications, "任务与提醒", "数据与安全 / Data & security", "任务与提醒 通知 精确提醒", "taskReminders"),
         pageSearchItem(Icons.Outlined.Folder, "任务清单数据位置", "数据与安全 / Data & security", "任务清单 位置 任务文件夹", "taskReminders"),
         pageSearchItem(Icons.Outlined.Lock, "应用密码", "数据与安全 / Data & security", "应用锁 应用密码 指纹解锁", "security"),
-        pageSearchItem(Icons.Outlined.Shield, "隐私密码", "数据与安全 / Data & security", "隐私空间 隐私密码 指纹解锁", "security"),
+        pageSearchItem(Icons.Outlined.Folder, "隐私锁密码", "数据与安全 / Data & security", "分类锁 隐藏 隐私锁密码", "security"),
+        pageSearchItem(Icons.Outlined.Lock, "隐私仓库", "数据与安全 / Data & security", "分类保护 隐藏分类 加密分类 解除保护 全部上锁", "security"),
+        pageSearchItem(Icons.Outlined.VpnKey, "管理加密密码", "数据与安全 / Data & security", "Markor 文件加密 解密 密码管理", "security"),
         dialogSearchItem(Icons.Outlined.Lock, "密码类型", "数据与安全 / Data & security", "密码类型 简单密码 复杂密码", "passwordMode"),
         pageSearchItem(Icons.Outlined.Description, "有备注的笔记", "数据与安全 / Data & security", "备注记录 有备注笔记", "remarkRecords"),
         pageSearchItem(Icons.Outlined.Image, "图片保存位置", "附件与文件 / Files", "图片保存位置 附件目录", "image"),
@@ -542,12 +544,10 @@ fun KardLeafSettingsScreen(
         pageSearchItem(Icons.Outlined.Folder, "基于当前笔记相对路径", "附件与文件 / Files", "基于当前笔记相对路径 图片引用", "imagePath"),
         pageSearchItem(Icons.Outlined.Folder, "当前笔记所在文件夹", "附件与文件 / Files", "当前笔记所在文件夹 图片存放位置", "imagePath"),
         pageSearchItem(Icons.Outlined.Folder, "固定在图片保存位置", "附件与文件 / Files", "固定在图片保存位置 图片存放位置", "imagePath"),
-        dialogSearchItem(Icons.Outlined.FileUpload, "导出数据备份", "数据与安全 / Data & security", "导出数据备份 导出用户数据 JSON", "backup"),
-        dialogSearchItem(Icons.Outlined.FileDownload, "导入数据备份", "数据与安全 / Data & security", "导入数据备份 导入 JSON 恢复数据", "backup"),
         pageSearchItem(Icons.Outlined.Search, "生成同步预览", "数据与安全 / Data & security", "生成同步预览 扫描本地远端 冲突", "webDav"),
-        pageSearchItem(Icons.Outlined.Sync, "开始文件级同步", "数据与安全 / Data & security", "开始文件级同步 上传 下载 冲突", "webDav"),
-        pageSearchItem(Icons.Outlined.Refresh, "刷新同步记录", "数据与安全 / Data & security", "刷新同步记录 WebDAV", "webDav"),
-        pageSearchItem(Icons.Outlined.DeleteSweep, "清空同步记录", "数据与安全 / Data & security", "清空同步记录 调试记录", "webDav"),
+        pageSearchItem(Icons.Outlined.Sync, "确认同步", "数据与安全 / Data & security", "确认同步 上传 下载 冲突", "webDav"),
+        pageSearchItem(Icons.Outlined.Refresh, "查看同步日志", "数据与安全 / Data & security", "查看同步日志 WebDAV", "webDav"),
+        pageSearchItem(Icons.Outlined.DeleteSweep, "清空同步日志", "数据与安全 / Data & security", "清空同步日志 调试记录", "webDav"),
         pageSearchItem(Icons.Outlined.Folder, "备份目录", "数据与安全 / Data & security", "备份目录 自动备份", "autoBackup"),
         pageSearchItem(Icons.Outlined.Notifications, "系统通知设置", "数据与安全 / Data & security", "系统通知设置 通知权限", "taskReminders"),
         pageSearchItem(Icons.Outlined.Schedule, "精确提醒权限", "数据与安全 / Data & security", "精确提醒权限 闹钟", "taskReminders"),
@@ -624,6 +624,8 @@ fun KardLeafSettingsScreen(
         )
     }
 
+    if (showSyncLog) SyncLogDialog { showSyncLog = false }
+
     if (showWebDavWarningDialog) {
         AlertDialog(
             onDismissRequest = { showWebDavWarningDialog = false },
@@ -632,8 +634,8 @@ fun KardLeafSettingsScreen(
                 Text(
                     settingsText(
                         settingsEnglish,
-                        "WebDAV 尚未经严格测试，使用过程中可能存在风险。推荐使用 Syncthing 等第三方后台同步软件。",
-                        "WebDAV has not been rigorously tested and may carry risks. Syncthing or another third-party background sync tool is recommended.",
+                        "启用前请备份笔记。首次配对和深度校验可能下载大量文件。镜像模式会覆盖另一端并删除多余文件，请仔细检查预览。",
+                        "Back up your vault first. Initial pairing and deep verification may download large amounts of data. Mirroring can overwrite and delete files. Review the preview carefully.",
                     ),
                 )
             },
@@ -645,9 +647,9 @@ fun KardLeafSettingsScreen(
         )
     }
 
-    LaunchedEffect(settingsPage) {
+    LaunchedEffect(settingsPage, localBackup) {
         when (settingsPage) {
-            "webDav" -> if (!prefsManager.hasSeenWebDavWarning()) {
+            "sync" -> if (!localBackup && !prefsManager.hasSeenWebDavWarning()) {
                 prefsManager.markWebDavWarningSeen()
                 showWebDavWarningDialog = true
             }
@@ -673,7 +675,7 @@ fun KardLeafSettingsScreen(
         normalizedAutoFileNameTemplate,
         autoFileNameDateFormat,
     )
-    val isTrashFolderValid = normalizedTrashFolderName.isNotBlank() && !normalizedTrashFolderName.contains(Regex("[\\\\/:*?\"<>|]"))
+    val isTrashFolderValid = !FolderLock.contains(normalizedTrashFolderName) && normalizedTrashFolderName.isNotBlank() && !normalizedTrashFolderName.contains(Regex("[\\\\/:*?\"<>|]"))
     val drawerEdgeWidth = drawerEdgeWidthText.trim().toIntOrNull()
     val isDrawerEdgeWidthValid = drawerEdgeWidth != null && drawerEdgeWidth in 24..160
     val historyLimit = historyLimitText.trim().toIntOrNull()
@@ -789,7 +791,7 @@ fun KardLeafSettingsScreen(
     fun hiddenFolderDisplayName(folder: String): String =
         when (folder) {
             PrefsManager.LEGACY_DRAFT_FOLDER_NAME -> settingsText(settingsEnglish, "速记（旧数据）", "Quick notes (legacy)")
-            else -> folder
+            else -> FolderLock.displayPath(folder)
         }
 
     fun handleImageFolderPicked(uri: Uri) {
@@ -805,14 +807,18 @@ fun KardLeafSettingsScreen(
         prefsManager.saveImageFolder(picked)
     }
 
-    fun handleBackupDirPicked(uri: Uri) {
+    fun handleBackupDirPicked(uri: Uri): Boolean {
         runCatching {
             context.contentResolver.takePersistableUriPermission(
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
+        }.onFailure {
+            android.widget.Toast.makeText(context, "无法保留备份目录授权，请重新选择", android.widget.Toast.LENGTH_LONG).show()
+            return false
         }
         prefsManager.saveAutoBackupDirUri(uri.toString())
+        return true
     }
 
     fun applyThemeStyle(style: PrefsManager.AppThemeStyle) {
@@ -957,11 +963,11 @@ fun KardLeafSettingsScreen(
                         },
                     )
                     normalizedLabels.forEach { label ->
-                        val displayName = label.substringAfterLast("/")
+                        val displayName = FolderLock.displayName(label)
                         SettingsChoiceRow(
                             icon = Icons.Outlined.Folder,
                             title = displayName,
-                            subtitle = label,
+                            subtitle = FolderLock.displayPath(label),
                             selected = defaultStartLabel == label,
                             onClick = {
                                 defaultStartLabel = label
@@ -983,6 +989,7 @@ fun KardLeafSettingsScreen(
     if (showTrashFolderPicker) {
         val normalizedFolders = remember(labels, trashFolderName) {
             (labels + trashFolderName)
+                .filterNot(FolderLock::contains)
                 .map { it.replace("\\", "/").trim() }
                 .filter { it.isNotBlank() && it != "." }
                 .map { it.substringAfterLast("/").trim() }
@@ -1107,12 +1114,6 @@ fun KardLeafSettingsScreen(
         autoCodeMirrorThresholdText = PrefsManager.DEFAULT_AUTO_CODEMIRROR_THRESHOLD_CHARS.toString()
         codeMirrorLivePreviewEnabled = PrefsManager.DEFAULT_CODEMIRROR_LIVE_PREVIEW_ENABLED
         editingImagePreviewEnabled = PrefsManager.DEFAULT_EDITING_IMAGE_PREVIEW_ENABLED
-        editorFontSizeSp = PrefsManager.DEFAULT_EDITOR_FONT_SIZE_SP
-        editorLineHeightMultiplier = PrefsManager.DEFAULT_EDITOR_LINE_HEIGHT_MULTIPLIER
-        editorLetterSpacingSp = PrefsManager.DEFAULT_EDITOR_LETTER_SPACING_SP
-        editorParagraphSpacingDp = PrefsManager.DEFAULT_EDITOR_PARAGRAPH_SPACING_DP
-        editorFontFamily = PrefsManager.DEFAULT_EDITOR_FONT_FAMILY
-        customEditorFontFamilyText = ""
         appLanguage = PrefsManager.DEFAULT_APP_LANGUAGE
         editorBottomToolbarAlwaysVisible = PrefsManager.DEFAULT_EDITOR_BOTTOM_TOOLBAR_ALWAYS_VISIBLE
         homeActionStyle = PrefsManager.HomeActionStyle.BOTTOM_TOOLBAR
@@ -1170,11 +1171,7 @@ fun KardLeafSettingsScreen(
         prefsManager.saveAutoCodeMirrorThresholdChars(PrefsManager.DEFAULT_AUTO_CODEMIRROR_THRESHOLD_CHARS)
         prefsManager.saveCodeMirrorLivePreviewEnabled(codeMirrorLivePreviewEnabled)
         prefsManager.saveEditingImagePreviewEnabled(editingImagePreviewEnabled)
-        prefsManager.saveEditorFontSizeSp(editorFontSizeSp)
-        prefsManager.saveEditorLineHeightMultiplier(editorLineHeightMultiplier)
-        prefsManager.saveEditorLetterSpacingSp(editorLetterSpacingSp)
-        prefsManager.saveEditorParagraphSpacingDp(editorParagraphSpacingDp)
-        prefsManager.saveEditorFontFamily(editorFontFamily)
+        prefsManager.saveEditorTypography(EditorTypography())
         prefsManager.saveAppLanguage(appLanguage)
         prefsManager.saveEditorBottomToolbarAlwaysVisible(editorBottomToolbarAlwaysVisible)
         prefsManager.saveHomeActionStyle(homeActionStyle)
@@ -1425,8 +1422,8 @@ fun KardLeafSettingsScreen(
                         } else {
                             settingsText(
                                 settingsEnglish,
-                                "兼容 OpenAI Chat Completions 格式。API Key 使用 Android Keystore 加密保存；隐私笔记不会调用外部 AI。",
-                                "Uses the OpenAI-compatible Chat Completions format. The API key is encrypted with Android Keystore; private notes are never sent to external AI.",
+                                "兼容 OpenAI Chat Completions 格式。API Key 使用 Android Keystore 加密保存。",
+                                "Uses the OpenAI-compatible Chat Completions format. The API key is encrypted with Android Keystore.",
                             )
                         },
                     )
@@ -1690,85 +1687,6 @@ fun KardLeafSettingsScreen(
                                 },
                             )
                         }
-                        "editorTypography" -> {
-                            SettingsSectionTitle(settingsText(settingsEnglish, "排版", "Typography"))
-                            SettingsValueSlider(
-                                title = settingsText(settingsEnglish, "字体大小", "Font size"),
-                                valueText = "${editorFontSizeSp.roundToInt()}sp",
-                                value = editorFontSizeSp,
-                                valueRange = PrefsManager.MIN_EDITOR_FONT_SIZE_SP..PrefsManager.MAX_EDITOR_FONT_SIZE_SP,
-                                onValueChange = {
-                                    editorFontSizeSp = it
-                                    prefsManager.saveEditorFontSizeSp(it)
-                                    onSettingsChanged()
-                                },
-                            )
-                            SettingsValueSlider(
-                                title = settingsText(settingsEnglish, "行高", "Line height"),
-                                valueText = "${(editorLineHeightMultiplier * 100).roundToInt()}%",
-                                value = editorLineHeightMultiplier,
-                                valueRange = PrefsManager.MIN_EDITOR_LINE_HEIGHT_MULTIPLIER..PrefsManager.MAX_EDITOR_LINE_HEIGHT_MULTIPLIER,
-                                onValueChange = {
-                                    editorLineHeightMultiplier = it
-                                    prefsManager.saveEditorLineHeightMultiplier(it)
-                                    onSettingsChanged()
-                                },
-                            )
-                            SettingsValueSlider(
-                                title = settingsText(settingsEnglish, "字间距", "Letter spacing"),
-                                valueText = String.format(Locale.ROOT, "%.1fsp", editorLetterSpacingSp),
-                                value = editorLetterSpacingSp,
-                                valueRange = PrefsManager.MIN_EDITOR_LETTER_SPACING_SP..PrefsManager.MAX_EDITOR_LETTER_SPACING_SP,
-                                onValueChange = {
-                                    editorLetterSpacingSp = it
-                                    prefsManager.saveEditorLetterSpacingSp(it)
-                                    onSettingsChanged()
-                                },
-                            )
-                            SettingsValueSlider(
-                                title = settingsText(settingsEnglish, "段落间距", "Paragraph spacing"),
-                                valueText = "${editorParagraphSpacingDp.roundToInt()}dp",
-                                value = editorParagraphSpacingDp,
-                                valueRange = PrefsManager.MIN_EDITOR_PARAGRAPH_SPACING_DP..PrefsManager.MAX_EDITOR_PARAGRAPH_SPACING_DP,
-                                onValueChange = {
-                                    editorParagraphSpacingDp = it
-                                    prefsManager.saveEditorParagraphSpacingDp(it)
-                                    onSettingsChanged()
-                                },
-                            )
-                            SettingsSectionDivider()
-                            SettingsSectionTitle(settingsText(settingsEnglish, "字体样式", "Font family"))
-                            EditorBuiltinFontFamilies.forEach { font ->
-                                SettingsChoiceRow(
-                                    icon = Icons.Outlined.FontDownload,
-                                    title = editorFontLabel(font, settingsEnglish),
-                                    subtitle = editorFontSubtitle(font, settingsEnglish),
-                                    selected = editorFontFamily == font.value,
-                                    onClick = {
-                                        editorFontFamily = font.value
-                                        customEditorFontFamilyText = ""
-                                        prefsManager.saveEditorFontFamily(font.value)
-                                        onSettingsChanged()
-                                    },
-                                )
-                            }
-                            OutlinedTextField(
-                                value = customEditorFontFamilyText,
-                                onValueChange = { value ->
-                                    customEditorFontFamilyText = value
-                                    val fontFamily = value.trim()
-                                    if (fontFamily.isNotBlank()) {
-                                        editorFontFamily = fontFamily
-                                        prefsManager.saveEditorFontFamily(fontFamily)
-                                        onSettingsChanged()
-                                    }
-                                },
-                                label = { Text(settingsText(settingsEnglish, "自定义字体族", "Custom font family")) },
-                                placeholder = { Text(settingsText(settingsEnglish, "例如 Noto Sans CJK SC", "Example: Noto Sans CJK SC")) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
                         "appLanguage" -> AppLanguageOptions.forEach { option ->
                             SettingsChoiceRow(
                                 icon = Icons.Outlined.Language,
@@ -1817,26 +1735,6 @@ fun KardLeafSettingsScreen(
                                     prefsManager.saveNoteSidePanelOpenMode(mode)
                                     onSettingsChanged()
                                     settingsDialog = null
-                                },
-                            )
-                        }
-                        "backup" -> {
-                            SettingsActionRow(
-                                icon = Icons.Outlined.FileUpload,
-                                title = "导出数据备份",
-                                subtitle = "导出用户数据 JSON",
-                                onClick = {
-                                    settingsDialog = null
-                                    onExportUserData()
-                                },
-                            )
-                            SettingsActionRow(
-                                icon = Icons.Outlined.FileDownload,
-                                title = "导入数据备份",
-                                subtitle = "从 JSON 恢复数据",
-                                onClick = {
-                                    settingsDialog = null
-                                    onImportUserData()
                                 },
                             )
                         }
@@ -2068,6 +1966,11 @@ fun KardLeafSettingsScreen(
                 },
             )
             val topBarActions: @Composable RowScope.() -> Unit = {
+                if (settingsPage == "sync" && !localBackup) {
+                    IconButton(onClick = { showSyncLog = true }) {
+                        Icon(Icons.Outlined.History, contentDescription = "查看同步日志")
+                    }
+                }
                 if (settingsPage == "history") {
                     Box {
                         IconButton(onClick = { showHistorySettingsMenu = true }) {
@@ -2163,7 +2066,7 @@ fun KardLeafSettingsScreen(
                     top = innerPadding.calculateTopPadding(),
                     end = innerPadding.calculateEndPadding(layoutDirection),
                 )
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(vertical = 8.dp),
         ) {
             AnimatedContent(
                 targetState = settingsPage,
@@ -2198,9 +2101,15 @@ fun KardLeafSettingsScreen(
                             },
                         ),
                 ) {
-                    Column(
+                    if (page == "editorTypography") {
+                        EditorTypographyPage(
+                            prefsManager, settingsEnglish, onSettingsChanged,
+                            Modifier.padding(bottom = innerPadding.calculateBottomPadding()),
+                        )
+                    } else Column(
                         modifier = Modifier
                             .fillMaxSize()
+                            .padding(horizontal = 16.dp)
                             .verticalScroll(if (page == "main") mainScrollState else detailScrollState),
                     ) {
                     when (page) {
@@ -2388,6 +2297,13 @@ fun KardLeafSettingsScreen(
                         selected = taskCornerRadiusDp,
                         label = ::taskCornerRadiusLabel,
                         onClick = { applyTaskCornerRadiusDp(it) },
+                    )
+                }
+                "templates" -> {
+                    TemplateSettingsPage(
+                        currentVault = currentVault,
+                        settingsEnglish = settingsEnglish,
+                        onSettingsChanged = onSettingsChanged,
                     )
                 }
                 "editorMore" -> {
@@ -2591,20 +2507,6 @@ fun KardLeafSettingsScreen(
                         },
                     )
                 }
-                "backup" -> {
-                    SettingsActionRow(
-                        icon = Icons.Outlined.Description,
-                        title = "导出数据备份",
-                        subtitle = "导出用户数据 JSON",
-                        onClick = onExportUserData,
-                    )
-                    SettingsActionRow(
-                        icon = Icons.Outlined.Description,
-                        title = "导入数据备份",
-                        subtitle = "从 JSON 恢复数据",
-                        onClick = onImportUserData,
-                    )
-                }
                 "drawer" -> {
                     SettingsSectionTitle("侧边栏手势区域")
                     OutlinedTextField(
@@ -2667,6 +2569,9 @@ fun KardLeafSettingsScreen(
                         isError = !isTrashFolderValid,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (FolderLock.contains(normalizedTrashFolderName)) {
+                        Text("该前缀为隐私分类保留，请使用其他名称", color = MaterialTheme.colorScheme.error)
+                    }
                     SettingsSectionDivider()
                     SettingsSectionTitle("回收站排序")
                     PrefsManager.TrashSortOrder.values().forEach { order ->
@@ -3207,382 +3112,40 @@ fun KardLeafSettingsScreen(
                 }
                 "security" -> {
                     SecuritySettingsPage(
+                        onManagePrivacy = onManagePrivacy,
+                        onManageEncryption = onManageEncryption,
+                        vaultName = currentVault?.displayName,
                         prefsManager = prefsManager,
                         passwordInputMode = passwordInputMode,
                         onChoosePasswordMode = { settingsDialog = "passwordMode" },
-                        onSetPrivacyPassword = onSetPrivacyPassword,
-                        onRemovePrivacyPassword = onRemovePrivacyPassword,
                     )
                 }
-                "s3" -> {
-                    CloudSyncTabRow(page) { settingsPage = it }
-                    S3SyncSettingsPage(prefsManager, s3SyncManager)
-                }
-                "webDav" -> {
-                    CloudSyncTabRow(page) { settingsPage = it }
-                    val webDavSyncManager = remember { WebDavCloudSyncManager(context, prefsManager) }
-                    val savedWebDavSettings = prefsManager.getWebDavSettings()
-                    var webDavServerUrl by remember { mutableStateOf(savedWebDavSettings.serverUrl) }
-                    var webDavUsername by remember { mutableStateOf(savedWebDavSettings.username) }
-                    var webDavPassword by remember { mutableStateOf(savedWebDavSettings.password) }
-                    var webDavRemoteFolder by remember { mutableStateOf(savedWebDavSettings.remoteFolder) }
-                    var webDavRealtimeEnabled by remember { mutableStateOf(prefsManager.isWebDavRealtimeSyncEnabled()) }
-                    var webDavRealtimeIntervalMs by remember { mutableStateOf(prefsManager.getWebDavRealtimePollIntervalMs()) }
-                    var webDavBusy by remember { mutableStateOf(false) }
-                    var webDavMessage by remember { mutableStateOf<String?>(null) }
-                    var webDavPreview by remember { mutableStateOf<WebDavCloudSyncManager.SyncPreview?>(null) }
-                    var webDavProgress by remember { mutableStateOf<WebDavCloudSyncManager.SyncProgress?>(null) }
-                    var webDavResolutions by remember {
-                        mutableStateOf<Map<String, WebDavCloudSyncManager.ConflictResolution>>(emptyMap())
+                "sync" -> {
+                    TabRow(selectedTabIndex = if (localBackup) 1 else 0) {
+                        Tab(!localBackup, onClick = { localBackup = false }, text = { Text("云同步") })
+                        Tab(localBackup, onClick = { localBackup = true }, text = { Text("本地备份") })
                     }
-                    var webDavLogVersion by remember { mutableStateOf(0) }
-                    val webDavLogs = remember(webDavLogVersion, webDavMessage) { prefsManager.getWebDavSyncLogs() }
-                    val webDavPendingConflicts = remember(webDavLogVersion, webDavMessage, webDavPreview) {
-                        prefsManager.getWebDavPendingConflicts()
+                    Spacer(Modifier.height(12.dp))
+                    SyncSettingsPage(prefsManager, syncController, vaults, onVaultsImported, onSwitchVault, visible = !localBackup)
+                    if (localBackup) LocalBackupPage(prefsManager, onImportVault, onExportVault) {
+                        openSettingsPage("autoBackup")
                     }
-
-                    fun saveWebDavSettings() {
-                        val saved = prefsManager.saveWebDavSettings(
-                            PrefsManager.WebDavSettings(
-                                serverUrl = webDavServerUrl,
-                                username = webDavUsername,
-                                password = webDavPassword,
-                                remoteFolder = webDavRemoteFolder,
-                                scope = PrefsManager.WebDavSyncScope.DATABASE_AND_VAULT,
-                                mode = PrefsManager.WebDavSyncMode.INCREMENTAL,
-                            ),
-
-                        )
-                        if (!saved) {
-                            webDavMessage = "WebDAV 密码安全保存失败，已保留原设置"
-                        }
-                    }
-
-                    fun applyWebDavPreview(preview: WebDavCloudSyncManager.SyncPreview) {
-                        webDavPreview = preview
-                        webDavResolutions = preview.conflicts.associate {
-                            it.relativePath to WebDavCloudSyncManager.ConflictResolution.SKIP
-                        }
-                        webDavMessage = "同步预览：${preview.summary()}"
-                    }
-
-                    fun formatWebDavTime(ms: Long): String {
-                        if (ms <= 0L) return "未知"
-                        return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
-                    }
-
-                    fun formatPendingConflict(line: String): String {
-                        val parts = line.split('\t')
-                        if (parts.size < 4) return line
-                        val localTime = parts[2].toLongOrNull() ?: 0L
-                        val remoteTime = parts[3].toLongOrNull() ?: 0L
-                        return "${parts[0]}\n原因：${parts[1]}\n本地 ${formatWebDavTime(localTime)}；远端 ${formatWebDavTime(remoteTime)}"
-                    }
-
-                    SettingsSectionTitle("WebDAV 账号", "建议使用服务商提供的应用密码")
-                    OutlinedTextField(
-                        value = webDavServerUrl,
-                        onValueChange = { value ->
-                            webDavServerUrl = value
-                            saveWebDavSettings()
-                        },
-                        label = { Text("WebDAV 地址") },
-                        placeholder = { Text("https://example.com/dav/files/用户名") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = webDavUsername,
-                        onValueChange = { value ->
-                            webDavUsername = value
-                            saveWebDavSettings()
-                        },
-                        label = { Text("用户名") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = webDavPassword,
-                        onValueChange = { value ->
-                            webDavPassword = value
-                            saveWebDavSettings()
-                        },
-                        label = { Text("密码 / 应用密码") },
-                        singleLine = true,
-                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = webDavRemoteFolder,
-                        onValueChange = { value ->
-                            webDavRemoteFolder = value
-                            saveWebDavSettings()
-                        },
-                        label = { Text("远程目录") },
-                        placeholder = { Text("KardLeaf") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    SettingsPageText("文件会按相对路径同步到远程目录的 vault/ 下。Room 数据库不再作为云同步主对象，zip 同步包也不会参与。")
-                    SettingsPageText("新版 WebDAV 已改为文件级同步，旧版 zip 同步包不会自动恢复。如需迁移，请先在旧版本恢复到本地，再使用新版文件级同步上传。")
-
-                    SettingsSectionDivider()
-                    SettingsSectionTitle("实时同步")
-                    SettingsSwitchRow(
-                        icon = Icons.Outlined.Sync,
-                        title = "实时同步",
-                        subtitle = "本机修改后自动延迟上传；同时约每 ${webDavRealtimeIntervalMs / 1000} 秒检查远程真实文件变化，遇到冲突会跳过并记录",
-                        checked = webDavRealtimeEnabled,
-                        onCheckedChange = { enabled ->
-                            webDavRealtimeEnabled = enabled
-                            prefsManager.saveWebDavRealtimeSyncEnabled(enabled)
-                            prefsManager.appendWebDavSyncLog(if (enabled) "实时同步已开启" else "实时同步已关闭")
-                            if (enabled) {
-                                prefsManager.markWebDavRealtimeLocalDirty()
-                            }
-                            webDavLogVersion++
-                        },
-                    )
-                    SettingsSectionTitle("实时检查间隔")
-                    listOf(1_000L, 2_000L, 5_000L, 15_000L).forEach { intervalMs ->
-                        SettingsChoiceRow(
-                            icon = Icons.Outlined.Schedule,
-                            title = "每 ${intervalMs / 1000} 秒检查一次",
-                            subtitle = if (intervalMs == 1_000L) {
-                                "调试用，检查更频繁，网络请求也更多"
-                            } else {
-                                "日常使用更省电、省流量"
-                            },
-                            selected = webDavRealtimeIntervalMs == intervalMs,
-                            onClick = {
-                                webDavRealtimeIntervalMs = intervalMs
-                                prefsManager.saveWebDavRealtimePollIntervalMs(intervalMs)
-                                prefsManager.appendWebDavSyncLog("实时检查间隔已改为 ${intervalMs / 1000} 秒")
-                                webDavLogVersion++
-                            },
-                        )
-                    }
-                    SettingsPageText("实时同步只处理笔记库文件，不会删除本地文件，也不会覆盖 Room 数据库。")
-
-                    if (webDavPendingConflicts.isNotEmpty()) {
-                        SettingsSectionDivider()
-                        SettingsSectionTitle("有冲突待处理", "请生成同步预览后选择保留本地、保留远端或跳过")
-                        webDavPendingConflicts.take(10).forEach { line ->
-                            SettingsPageText(formatPendingConflict(line))
-                        }
-                        if (webDavPendingConflicts.size > 10) {
-                            SettingsPageText("还有 ${webDavPendingConflicts.size - 10} 个冲突未显示。")
-                        }
-                    }
-
-                    SettingsSectionDivider()
-                    SettingsSectionTitle("同步预览")
-                    SettingsActionRow(
-                        icon = Icons.Outlined.Search,
-                        title = "生成同步预览",
-                        subtitle = if (webDavBusy) {
-                            "扫描中..."
-                        } else {
-                            "扫描本地和远端文件，列出上传、下载和冲突"
-                        },
-                        onClick = {
-                            if (!webDavBusy) {
-                                webDavBusy = true
-                                webDavMessage = null
-                                webDavProgress = null
-                                scope.launch {
-                                    val result = runCatching { webDavSyncManager.previewSync() }
-                                    result.onSuccess { preview ->
-                                        applyWebDavPreview(preview)
-                                        prefsManager.appendWebDavSyncLog("同步预览：${preview.summary()}")
-                                    }
-                                    result.onFailure { error ->
-                                        webDavMessage = WebDavCloudSyncManager.readableError(error, "同步预览失败")
-                                        prefsManager.appendWebDavSyncLog(WebDavCloudSyncManager.readableError(error, "同步预览失败"))
-                                    }
-                                    webDavLogVersion++
-                                    webDavBusy = false
-                                }
-                            }
-                        },
-                    )
-                    webDavPreview?.let { preview ->
-                        SettingsPageText("预览结果：${preview.summary()}")
-                        if (preview.toUpload.isNotEmpty()) {
-                            SettingsPageText("本地新增待上传：${preview.toUpload.take(8).joinToString("、")}")
-                        }
-                        if (preview.localNewer.isNotEmpty()) {
-                            SettingsPageText("本地较新待上传：${preview.localNewer.take(8).joinToString("、")}")
-                        }
-                        if (preview.toDownload.isNotEmpty()) {
-                            SettingsPageText("远端新增待下载：${preview.toDownload.take(8).joinToString("、")}")
-                        }
-                        if (preview.remoteNewer.isNotEmpty()) {
-                            SettingsPageText("远端较新待下载：${preview.remoteNewer.take(8).joinToString("、")}")
-                        }
-                        if (preview.conflicts.isNotEmpty()) {
-                            SettingsSectionTitle("冲突处理", "默认跳过；逐个选择后再开始同步")
-                            preview.conflicts.take(20).forEach { conflict ->
-                                val selectedResolution = webDavResolutions[conflict.relativePath]
-                                    ?: WebDavCloudSyncManager.ConflictResolution.SKIP
-                                SettingsPageText(
-                                    "${conflict.relativePath}\n原因：${conflict.reason.label}\n本地 ${formatWebDavTime(conflict.localModifiedMs)}；远端 ${formatWebDavTime(conflict.remoteModifiedMs)}",
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    listOf(
-                                        WebDavCloudSyncManager.ConflictResolution.KEEP_LOCAL to "保留本地",
-                                        WebDavCloudSyncManager.ConflictResolution.KEEP_REMOTE to "保留远端",
-                                        WebDavCloudSyncManager.ConflictResolution.SKIP to "跳过",
-                                    ).forEach { (resolution, label) ->
-                                        TextButton(
-                                            onClick = {
-                                                webDavResolutions = webDavResolutions + (conflict.relativePath to resolution)
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Text(if (selectedResolution == resolution) "已选 $label" else label)
-                                        }
-                                    }
-                                }
-                            }
-                            if (preview.conflicts.size > 20) {
-                                SettingsPageText("还有 ${preview.conflicts.size - 20} 个冲突未展开，默认跳过。")
-                            }
-                        }
-                    }
-                    webDavProgress?.let { progress ->
-                        SettingsPageText("同步中：${progress.operation.label} ${progress.processedFiles}/${progress.totalFiles}  ${progress.currentFile}")
-                    }
-                    SettingsActionRow(
-                        icon = Icons.Outlined.Sync,
-                        title = "开始文件级同步",
-                        subtitle = if (webDavBusy) {
-                            "同步中..."
-                        } else if (webDavPreview == null) {
-                            "请先生成同步预览"
-                        } else {
-                            "按预览执行；冲突只按你的选择处理"
-                        },
-                        onClick = {
-                            if (!webDavBusy) {
-                                val preview = webDavPreview
-                                if (preview == null) {
-                                    webDavMessage = "请先生成同步预览。"
-                                    return@SettingsActionRow
-                                }
-                                if (preview.isEmpty) {
-                                    webDavMessage = "没有需要同步的文件。"
-                                    return@SettingsActionRow
-                                }
-                                webDavBusy = true
-                                webDavMessage = null
-                                webDavProgress = null
-                                scope.launch {
-                                    val result = runCatching {
-                                        webDavSyncManager.sync(
-                                            preview = preview,
-                                            resolutions = webDavResolutions,
-                                        ) { progress ->
-                                            webDavProgress = progress
-                                        }
-                                    }
-                                    result.onSuccess { syncResult ->
-                                        webDavMessage = syncResult.message
-                                        if (syncResult.downloadedCount > 0) {
-                                            onWebDavVaultChanged(syncResult.changedPaths)
-                                        }
-                                        if (syncResult.skippedConflictCount > 0) {
-                                            runCatching { webDavSyncManager.previewSync() }
-                                                .onSuccess { applyWebDavPreview(it) }
-                                        } else {
-                                            webDavPreview = null
-                                            webDavResolutions = emptyMap()
-                                        }
-                                        prefsManager.appendWebDavSyncLog(
-                                            if (syncResult.skippedConflictCount > 0) {
-                                                "手动同步有冲突待处理：${syncResult.message}"
-                                            } else {
-                                                "手动同步成功：${syncResult.message}"
-                                            },
-                                        )
-                                    }
-                                    result.onFailure { error ->
-                                        webDavMessage = WebDavCloudSyncManager.readableError(error, "WebDAV 同步失败")
-                                        prefsManager.appendWebDavSyncLog(WebDavCloudSyncManager.readableError(error, "手动同步失败"))
-                                    }
-                                    webDavProgress = null
-                                    webDavLogVersion++
-                                    webDavBusy = false
-                                }
-                            }
-                        },
-                    )
-                    SettingsSectionDivider()
-                    SettingsSectionTitle("同步记录", "用于判断实时同步是否真的执行")
-                    SettingsActionRow(
-                        icon = Icons.Outlined.Search,
-                        title = "测试远端检查",
-                        subtitle = "检查是否能识别 WebDAV/vault/ 真实文件",
-                        onClick = {
-                            if (!webDavBusy) {
-                                webDavBusy = true
-                                scope.launch {
-                                    val result = runCatching { webDavSyncManager.describeRealtimeRemoteState() }
-                                    webDavMessage = result.getOrElse { WebDavCloudSyncManager.readableError(it, "实时同步检查失败") }
-                                    result.onSuccess { message -> prefsManager.appendWebDavSyncLog(message) }
-                                    result.onFailure { error -> prefsManager.appendWebDavSyncLog(WebDavCloudSyncManager.readableError(error, "实时同步检查失败")) }
-                                    webDavLogVersion++
-                                    webDavBusy = false
-                                }
-                            }
-                        },
-                    )
-                    SettingsActionRow(
-                        icon = Icons.Outlined.Refresh,
-                        title = "刷新同步记录",
-                        subtitle = "查看最近 ${webDavLogs.size} 条记录",
-                        onClick = { webDavLogVersion++ },
-                    )
-                    SettingsActionRow(
-                        icon = Icons.Outlined.DeleteSweep,
-                        title = "清空同步记录",
-                        subtitle = "只清除调试记录，不影响同步数据",
-                        onClick = {
-                            prefsManager.clearWebDavSyncLogs()
-                            webDavLogVersion++
-                        },
-                    )
-                    if (webDavLogs.isEmpty()) {
-                        SettingsPageText("暂无同步记录。开启实时同步后，检测、上传、下载或失败会显示在这里。")
-                    } else {
-                        webDavLogs.take(30).forEach { logLine ->
-                            SettingsPageText(logLine)
-                        }
-                    }
-
-                    webDavMessage?.let { message ->
-                        SettingsPageText(message)
-                    }
-                    SettingsPageText("注意：同步不会删除本地文件；同一路径两端都变动时会进入冲突列表，未选择的冲突默认跳过。")
                 }
                 "autoBackup" -> {
                     var intervalDays by remember { mutableStateOf(prefsManager.getAutoBackupIntervalDays()) }
-                    val currentDir = prefsManager.getAutoBackupDirUri()
+                    var currentDir by remember { mutableStateOf(prefsManager.getAutoBackupDirUri()) }
                     SettingsActionRow(
                         icon = Icons.Outlined.Folder,
                         title = "备份目录",
                         subtitle = if (currentDir != null) "已选择目录（点击重新选择）" else "未选择目录",
-                        onClick = { onSelectBackupDir(::handleBackupDirPicked) },
+                        onClick = { onSelectBackupDir { if (handleBackupDirPicked(it)) currentDir = it.toString() } },
                     )
-                    SettingsPageText("超过周期后启动时自动备份")
+                    SettingsPageText("到期后启动应用时，将当前笔记库完整复制到库外目录。设有隐私锁时需解锁后才能备份。每次会新建文件夹，请留意可用空间。")
                     listOf(0, 1, 3, 7, 30).forEach { days ->
                         SettingsChoiceRow(
                             icon = Icons.Outlined.Schedule,
                             title = if (days == 0) "关闭" else "每 $days 天",
-                            subtitle = if (days == 0) "不自动备份" else "到期启动时备份",
+                            subtitle = "",
                             selected = intervalDays == days,
                             onClick = { intervalDays = days; prefsManager.saveAutoBackupIntervalDays(days) },
                         )
@@ -3716,18 +3279,6 @@ fun KardLeafSettingsScreen(
                     SettingsSectionTitle(settingsText(settingsEnglish, "数据与安全更多", "More data settings"))
                     SettingsListGroup {
                         SettingsActionRow(
-                            Icons.Outlined.Backup,
-                            settingsText(settingsEnglish, "数据备份", "Data backup"),
-                            settingsText(settingsEnglish, "导入或导出用户数据 JSON", "Import or export user data JSON"),
-                            { settingsDialog = "backup" },
-                        )
-                        SettingsActionRow(
-                            Icons.Outlined.Schedule,
-                            settingsText(settingsEnglish, "自动备份", "Automatic backup"),
-                            settingsText(settingsEnglish, "定时备份到指定目录", "Scheduled backups to a selected folder"),
-                            { openSettingsPage("autoBackup") },
-                        )
-                        SettingsActionRow(
                             Icons.Outlined.Notifications,
                             settingsText(settingsEnglish, "任务与提醒", "Tasks & reminders"),
                             settingsText(settingsEnglish, "通知权限和精确提醒状态", "Notification and exact reminder status"),
@@ -3846,7 +3397,7 @@ fun KardLeafSettingsScreen(
                     SettingsActionRow(
                         icon = Icons.Outlined.Info,
                         title = "版本",
-                        subtitle = versionName.ifBlank { "1.10.3" },
+                        subtitle = versionName.ifBlank { "1.11.0" },
                         onClick = {},
                     )
                     if (BuildConfig.KARDLEAF_DEV_VARIANT || BuildConfig.DEBUG) {
@@ -4005,7 +3556,7 @@ fun KardLeafSettingsScreen(
                         SettingsActionRow(
                             icon = Icons.Outlined.Folder,
                             title = "默认启动分类",
-                            subtitle = if (defaultStartLabel.isNotBlank()) defaultStartLabel else settingsText(settingsEnglish, "全部笔记", "All notes"),
+                            subtitle = if (defaultStartLabel.isNotBlank()) FolderLock.displayPath(defaultStartLabel) else settingsText(settingsEnglish, "全部笔记", "All notes"),
                             onClick = { showLabelPicker = true },
                         )
                     }
@@ -4049,17 +3600,23 @@ fun KardLeafSettingsScreen(
                                 { openSettingsPage("toolbar") },
                             )
                             SettingsActionRow(
+                                templateToolbarIcon,
+                                settingsText(settingsEnglish, "模板", "Templates"),
+                                settingsText(settingsEnglish, "模板目录、日期和时间变量", "Template folder, date and time variables"),
+                                { openSettingsPage("templates") },
+                            )
+                            SettingsActionRow(
                                 Icons.Outlined.FontDownload,
-                                settingsText(settingsEnglish, "字体", "Font"),
+                                settingsText(settingsEnglish, "字体与排版", "Font and typography"),
                                 "",
-                                { settingsDialog = "editorTypography" },
+                                { openSettingsPage("editorTypography") },
                             )
                             SettingsActionRow(Icons.Outlined.MoreHoriz, settingsText(settingsEnglish, "更多", "More"), "", { openSettingsPage("editorMore") })
                         }
                         SettingsSectionDivider()
                         SettingsSectionTitle(settingsText(settingsEnglish, "数据与安全", "Data & security"))
                         SettingsListGroup(showSubtitles = false) {
-                            SettingsActionRow(Icons.Outlined.Cloud, settingsText(settingsEnglish, "云同步", "Cloud sync"), "", { openSettingsPage("webDav") })
+                            SettingsActionRow(Icons.Outlined.Cloud, settingsText(settingsEnglish, "同步", "Sync"), "", { openSettingsPage("sync") })
                             SettingsActionRow(Icons.Outlined.History, settingsText(settingsEnglish, "历史版本", "Version history"), "", { openSettingsPage("history") })
                             SettingsActionRow(Icons.Outlined.Description, settingsText(settingsEnglish, "备注", "Remarks"), "", { openSettingsPage("remarkRecords") })
                             SettingsActionRow(Icons.Outlined.Lock, settingsText(settingsEnglish, "安全", "Security"), "", { openSettingsPage("security") })
@@ -4107,6 +3664,269 @@ fun KardLeafSettingsScreen(
              }
         }
     }
+}
+
+@Composable
+private fun TemplateSettingsPage(
+    currentVault: VaultInfo?,
+    settingsEnglish: Boolean,
+    onSettingsChanged: () -> Unit,
+) {
+    val context = LocalContext.current
+    val templateStore = remember { TemplateStore(context) }
+    val scope = rememberCoroutineScope()
+    var templateFolder by remember(currentVault?.uri) { mutableStateOf(DEFAULT_TEMPLATE_FOLDER) }
+    var templateDateFormat by remember(currentVault?.uri) { mutableStateOf(DEFAULT_TEMPLATE_DATE_FORMAT) }
+    var templateTimeFormat by remember(currentVault?.uri) { mutableStateOf(DEFAULT_TEMPLATE_TIME_FORMAT) }
+    var templateConfigMessage by remember(currentVault?.uri) { mutableStateOf<String?>(null) }
+    var templateFolderMessage by remember(currentVault?.uri) { mutableStateOf<String?>(null) }
+    var templateFolderSuggestions by remember(currentVault?.uri) { mutableStateOf<List<String>>(emptyList()) }
+    var templateFolderFieldFocused by remember(currentVault?.uri) { mutableStateOf(false) }
+    var templateFolderSuggestionsExpanded by remember(currentVault?.uri) { mutableStateOf(false) }
+    var templateFolderSuggestionsLoading by remember(currentVault?.uri) { mutableStateOf(false) }
+    var templateConfigLoading by remember(currentVault?.uri) { mutableStateOf(currentVault != null) }
+    var templateConfigLoaded by remember(currentVault?.uri) { mutableStateOf(currentVault == null) }
+
+    LaunchedEffect(currentVault?.uri) {
+        val vaultUri = currentVault?.uri
+        templateConfigLoading = vaultUri != null
+        templateConfigLoaded = vaultUri == null
+        templateFolderSuggestions = emptyList()
+        templateFolderSuggestionsExpanded = false
+        templateFolderSuggestionsLoading = false
+        if (vaultUri == null) {
+            templateConfigMessage = null
+            templateFolderMessage = null
+            templateConfigLoading = false
+            return@LaunchedEffect
+        }
+        templateConfigLoading = true
+        val rootUri = vaultUri.let(Uri::parse)
+        val loaded = templateStore.loadConfig(rootUri)
+        templateFolder = loaded.settings.folder
+        templateDateFormat = loaded.settings.dateFormat
+        templateTimeFormat = loaded.settings.timeFormat
+        templateConfigMessage = loaded.message
+        templateFolderMessage = templateStore.checkFolder(rootUri, loaded.settings.folder)
+        templateConfigLoaded = true
+        templateConfigLoading = false
+    }
+
+    LaunchedEffect(currentVault?.uri, templateFolder, templateFolderFieldFocused, templateConfigLoaded) {
+        if (!templateConfigLoaded || !templateFolderFieldFocused) {
+            templateFolderSuggestions = emptyList()
+            templateFolderSuggestionsLoading = false
+            return@LaunchedEffect
+        }
+        templateFolderSuggestionsLoading = true
+        templateFolderSuggestions = emptyList()
+        try {
+            delay(120)
+            val rootUri = currentVault?.uri?.let(Uri::parse)
+            templateFolderSuggestions = templateStore.suggestTemplateFolders(rootUri, templateFolder)
+        } finally {
+            templateFolderSuggestionsLoading = false
+        }
+    }
+
+    fun saveTemplateSettings() {
+        if (currentVault == null || !templateConfigLoaded) return
+        val folder = templateFolder.trim()
+        val datePattern = templateDateFormat.trim()
+        val timePattern = templateTimeFormat.trim()
+        if (!TemplateRenderer.isPatternUsable(datePattern) || !TemplateRenderer.isPatternUsable(timePattern)) {
+            templateConfigMessage = "日期或时间格式无效，请检查格式后再保存"
+            return
+        }
+        scope.launch {
+            templateConfigLoading = true
+            val rootUri = currentVault.uri.let(Uri::parse)
+            val folderError = templateStore.checkFolder(rootUri, folder)
+            templateFolderMessage = folderError
+            if (folderError != null) {
+                templateConfigLoading = false
+                return@launch
+            }
+            val result = templateStore.saveConfig(
+                rootUri,
+                TemplateSettings(folder = folder, dateFormat = datePattern, timeFormat = timePattern),
+            )
+            templateConfigMessage = if (result.isSuccess) {
+                "模板设置已保存"
+            } else {
+                result.exceptionOrNull()?.message ?: "模板设置保存失败"
+            }
+            templateConfigLoading = false
+            if (result.isSuccess) onSettingsChanged()
+        }
+    }
+
+    SettingsSectionTitle(
+        settingsText(settingsEnglish, "模板", "Templates"),
+        settingsText(settingsEnglish, "类似 Obsidian 核心 Templates", "Similar to Obsidian core Templates"),
+    )
+    if (currentVault == null) {
+        SettingsPageText(settingsText(settingsEnglish, "当前没有可用笔记库", "No vault is available"))
+    }
+    templateConfigMessage?.let { message -> SettingsPageText(message) }
+    SettingsListGroup {
+        if (currentVault != null && !templateConfigLoaded) {
+            SettingsPageText("正在读取模板配置…")
+        } else {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("模板文件夹位置", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "该文件夹中的 Markdown 文件可以作为模板",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Column(
+                    modifier = Modifier.width(240.dp),
+                    horizontalAlignment = Alignment.Start,
+                ) {
+                    OutlinedTextField(
+                        value = templateFolder,
+                        onValueChange = {
+                            templateFolder = it
+                            templateFolderMessage = null
+                            templateFolderSuggestions = emptyList()
+                            templateFolderSuggestionsExpanded = true
+                        },
+                        label = { Text("相对路径") },
+                        placeholder = { Text("模板") },
+                        singleLine = true,
+                        isError = templateFolderMessage != null,
+                        modifier = Modifier
+                            .width(170.dp)
+                            .onFocusChanged { state ->
+                                templateFolderFieldFocused = state.isFocused
+                                templateFolderSuggestionsExpanded = state.isFocused
+                            },
+                    )
+                    if (templateFolderSuggestionsExpanded &&
+                        (templateFolderSuggestionsLoading || templateFolderSuggestions.isNotEmpty())
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .width(240.dp)
+                                .heightIn(max = 280.dp),
+                            shape = MaterialTheme.shapes.small,
+                            tonalElevation = 3.dp,
+                            shadowElevation = 4.dp,
+                        ) {
+                            if (templateFolderSuggestionsLoading && templateFolderSuggestions.isEmpty()) {
+                                Text(
+                                    "正在查找仓库目录…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(12.dp),
+                                )
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .heightIn(max = 280.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
+                                    templateFolderSuggestions.forEach { suggestion ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    suggestion,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
+                                            onClick = {
+                                                templateFolder = suggestion
+                                                templateFolderMessage = null
+                                                templateFolderSuggestionsExpanded = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            templateFolderMessage?.let { message ->
+                Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            SettingsSectionDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("日期格式", style = MaterialTheme.typography.titleSmall)
+                    Text("说明 {{date}} 的默认格式", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                OutlinedTextField(
+                    value = templateDateFormat,
+                    onValueChange = { templateDateFormat = it },
+                    label = { Text("格式") },
+                    singleLine = true,
+                    isError = !TemplateRenderer.isPatternUsable(templateDateFormat.trim()),
+                    modifier = Modifier.width(170.dp),
+                )
+            }
+            SettingsPageText(
+                if (TemplateRenderer.isPatternUsable(templateDateFormat.trim())) {
+                    "示例：${TemplateRenderer.preview(templateDateFormat.trim())}"
+                } else {
+                    "日期格式无效"
+                },
+            )
+            SettingsSectionDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("时间格式", style = MaterialTheme.typography.titleSmall)
+                    Text("说明 {{time}} 的默认格式", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                OutlinedTextField(
+                    value = templateTimeFormat,
+                    onValueChange = { templateTimeFormat = it },
+                    label = { Text("格式") },
+                    singleLine = true,
+                    isError = !TemplateRenderer.isPatternUsable(templateTimeFormat.trim()),
+                    modifier = Modifier.width(170.dp),
+                )
+            }
+            SettingsPageText(
+                if (TemplateRenderer.isPatternUsable(templateTimeFormat.trim())) {
+                    "示例：${TemplateRenderer.preview(templateTimeFormat.trim())}"
+                } else {
+                    "时间格式无效"
+                },
+            )
+            TextButton(
+                onClick = ::saveTemplateSettings,
+                enabled = currentVault != null && templateConfigLoaded && !templateConfigLoading,
+                modifier = Modifier.align(Alignment.End),
+            ) {
+                Text(if (templateConfigLoading) "保存中…" else "保存")
+            }
+        }
+        }
+    }
+    SettingsPageText("支持 {{title}}、{{date}}、{{time}}、{{date:YYYY年MM月DD日}} 和 {{time:HH:mm:ss}}；未知变量保持原样。")
+    SettingsPageText("当前不支持 YAML Front Matter 属性合并，也不执行 Templater、JavaScript 或脚本。")
 }
 
 @Composable
@@ -4358,66 +4178,40 @@ private enum class SecurityPasswordTarget(
     val passwordName: String,
 ) {
     APP("应用锁", "应用密码"),
-    PRIVACY("隐私空间", "隐私密码"),
+    FOLDER("隐私锁", "隐私锁密码"),
 }
 
 @Composable
 private fun SecuritySettingsPage(
+    onManagePrivacy: () -> Unit,
+    onManageEncryption: () -> Unit,
+    vaultName: String?,
     prefsManager: PrefsManager,
     passwordInputMode: PrefsManager.PasswordInputMode,
     onChoosePasswordMode: () -> Unit,
-    onSetPrivacyPassword: suspend (String?, String) -> Result<Unit>,
-    onRemovePrivacyPassword: suspend (String) -> Result<Unit>,
 ) {
-    val scope = rememberCoroutineScope()
     var hasAppPassword by remember { mutableStateOf(prefsManager.getAppPasswordHash() != null) }
-    var hasPrivacyPassword by remember { mutableStateOf(prefsManager.getPrivacyPasswordHash() != null) }
     var appBiometricEnabled by remember { mutableStateOf(prefsManager.isAppBiometricUnlockEnabled()) }
-    var privacyBiometricEnabled by remember { mutableStateOf(prefsManager.isPrivacyBiometricUnlockEnabled()) }
     var editTarget by remember { mutableStateOf<SecurityPasswordTarget?>(null) }
     var clearTarget by remember { mutableStateOf<SecurityPasswordTarget?>(null) }
-    var privacyPasswordBusy by remember { mutableStateOf(false) }
-    var privacyPasswordError by remember { mutableStateOf<String?>(null) }
 
     editTarget?.let { target ->
-        val hasPassword = when (target) {
-            SecurityPasswordTarget.APP -> hasAppPassword
-            SecurityPasswordTarget.PRIVACY -> hasPrivacyPassword
-        }
+        val folderHash = if (target == SecurityPasswordTarget.FOLDER) prefsManager.folderPinHash() else null
         SecurityPasswordEditDialog(
             target = target,
-            hasPassword = hasPassword,
-            passwordInputMode = passwordInputMode,
-            busy = target == SecurityPasswordTarget.PRIVACY && privacyPasswordBusy,
-            externalError = privacyPasswordError.takeIf { target == SecurityPasswordTarget.PRIVACY },
-            onDismiss = {
-                privacyPasswordError = null
+            hasPassword = if (target == SecurityPasswordTarget.APP) hasAppPassword else folderHash != null,
+            passwordInputMode = if (target == SecurityPasswordTarget.APP) passwordInputMode else PrefsManager.PasswordInputMode.SIMPLE,
+            prefs = prefsManager,
+            folderHash = folderHash,
+            onDismiss = { editTarget = null },
+            onSave = { password ->
+                if (target == SecurityPasswordTarget.APP) {
+                    prefsManager.saveAppPasswordHash(hashPassword(password))
+                    hasAppPassword = true
+                }
                 editTarget = null
             },
-            onSave = { currentPassword, password ->
-                when (target) {
-                    SecurityPasswordTarget.APP -> {
-                        prefsManager.saveAppPasswordHash(hashPassword(password))
-                        hasAppPassword = true
-                        editTarget = null
-                    }
-                    SecurityPasswordTarget.PRIVACY -> {
-                        privacyPasswordBusy = true
-                        privacyPasswordError = null
-                        scope.launch {
-                            onSetPrivacyPassword(currentPassword, password)
-                                .onSuccess {
-                                    hasPrivacyPassword = true
-                                    editTarget = null
-                                }
-                                .onFailure { privacyPasswordError = it.message ?: "隐私密码保存失败" }
-                            privacyPasswordBusy = false
-                        }
-                    }
-                }
-            },
             onRemoveRequest = {
-                privacyPasswordError = null
                 editTarget = null
                 clearTarget = target
             },
@@ -4428,44 +4222,18 @@ private fun SecuritySettingsPage(
         SecurityPasswordClearDialog(
             target = target,
             passwordInputMode = passwordInputMode,
-            savedPasswordHash = when (target) {
-                SecurityPasswordTarget.APP -> prefsManager.getAppPasswordHash()
-                SecurityPasswordTarget.PRIVACY -> prefsManager.getPrivacyPasswordHash()
-            },
-            busy = target == SecurityPasswordTarget.PRIVACY && privacyPasswordBusy,
-            externalError = privacyPasswordError.takeIf { target == SecurityPasswordTarget.PRIVACY },
-            onDismiss = {
-                privacyPasswordError = null
+            savedPasswordHash = prefsManager.getAppPasswordHash(),
+            onDismiss = { clearTarget = null },
+            onConfirmed = {
+                prefsManager.saveAppPasswordHash(null)
+                hasAppPassword = false
+                appBiometricEnabled = false
                 clearTarget = null
-            },
-            onConfirmed = { password ->
-                when (target) {
-                    SecurityPasswordTarget.APP -> {
-                        prefsManager.saveAppPasswordHash(null)
-                        hasAppPassword = false
-                        appBiometricEnabled = false
-                        clearTarget = null
-                    }
-                    SecurityPasswordTarget.PRIVACY -> {
-                        privacyPasswordBusy = true
-                        privacyPasswordError = null
-                        scope.launch {
-                            onRemovePrivacyPassword(password)
-                                .onSuccess {
-                                    hasPrivacyPassword = false
-                                    privacyBiometricEnabled = false
-                                    clearTarget = null
-                                }
-                                .onFailure { privacyPasswordError = it.message ?: "隐私密码移除失败" }
-                            privacyPasswordBusy = false
-                        }
-                    }
-                }
             },
         )
     }
 
-    SettingsSectionTitle("解锁方式", "密码用于后备验证，指纹用于快捷解锁")
+    SettingsSectionTitle("应用锁", "保护整个 KardLeaf")
     SettingsListGroup {
         SettingsActionRow(
             icon = Icons.Outlined.Password,
@@ -4477,10 +4245,6 @@ private fun SecuritySettingsPage(
             },
             onClick = onChoosePasswordMode,
         )
-    }
-
-    SettingsSectionTitle("应用锁", "保护整个 KardLeaf")
-    SettingsListGroup {
         SettingsActionRow(
             icon = Icons.Outlined.Lock,
             title = "应用密码",
@@ -4507,36 +4271,19 @@ private fun SecuritySettingsPage(
         )
     }
 
-    SettingsSectionTitle("隐私空间", "单独保护隐私仓库中的笔记")
+    SettingsSectionTitle("隐私锁", "用于隐私仓库、隐藏分类和加密分类的访问验证")
     SettingsListGroup {
         SettingsActionRow(
-            icon = Icons.Outlined.Shield,
-            title = "隐私密码",
-            subtitle = if (hasPrivacyPassword) "已设置 · 点击修改或移除" else "未设置 · 首次进入时也可创建",
-            onClick = { editTarget = SecurityPasswordTarget.PRIVACY },
+            Icons.Outlined.Folder, "隐私锁密码",
+            "设置或修改 4 位数字密码 · 支持指纹解锁",
+            { editTarget = SecurityPasswordTarget.FOLDER },
         )
-        SettingsToggleRow(
-            icon = Icons.Outlined.Fingerprint,
-            title = "隐私空间指纹解锁",
-            subtitle = when {
-                !hasPrivacyPassword -> "需要先设置隐私密码"
-                privacyBiometricEnabled -> "可在隐私空间解锁页点击指纹按钮"
-                else -> "使用系统录入的指纹快捷解锁"
-            },
-            checked = hasPrivacyPassword && privacyBiometricEnabled,
-            onCheckedChange = { enabled ->
-                if (!hasPrivacyPassword && enabled) {
-                    editTarget = SecurityPasswordTarget.PRIVACY
-                } else {
-                    privacyBiometricEnabled = hasPrivacyPassword && enabled
-                    prefsManager.savePrivacyBiometricUnlockEnabled(privacyBiometricEnabled)
-                }
-            },
-        )
+        SettingsActionRow(Icons.Outlined.Lock, "隐私仓库", "管理隐藏分类和加密分类", onManagePrivacy)
     }
-
-    SettingsSectionDivider()
-    SettingsPageText("指纹只作为快捷解锁方式。关闭或验证失败时，仍可使用对应密码。")
+    SettingsSectionTitle("加密密码", "用于当前笔记库的 Markor 文件")
+    SettingsListGroup {
+        SettingsActionRow(Icons.Outlined.VpnKey, "管理加密密码", vaultName ?: "当前笔记库", onManageEncryption)
+    }
 }
 
 @Composable
@@ -4544,13 +4291,15 @@ private fun SecurityPasswordEditDialog(
     target: SecurityPasswordTarget,
     hasPassword: Boolean,
     passwordInputMode: PrefsManager.PasswordInputMode,
-    busy: Boolean = false,
-    externalError: String? = null,
     onDismiss: () -> Unit,
-    onSave: (String?, String) -> Unit,
+    onSave: (String) -> Unit,
     onRemoveRequest: () -> Unit,
+    folderHash: String?,
+    prefs: PrefsManager,
 ) {
-    var currentPassword by remember(target) { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var oldPin by remember { mutableStateOf("") }
     var password by remember(target) { mutableStateOf("") }
     var confirmation by remember(target) { mutableStateOf("") }
     var error by remember(target) { mutableStateOf<String?>(null) }
@@ -4564,32 +4313,19 @@ private fun SecurityPasswordEditDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (hasPassword) "修改${target.passwordName}" else "设置${target.passwordName}") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (folderHash != null) {
+                    OutlinedTextField(
+                        oldPin, { oldPin = normalize(it); error = null }, singleLine = true,
+                        label = { Text("当前隐私锁密码") }, keyboardOptions = keyboardOptions,
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                }
                 Text(
                     text = if (simpleMode) "设置 4 位数字密码" else "设置一个仅用于 ${target.title} 的密码",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (target == SecurityPasswordTarget.PRIVACY && hasPassword) {
-                    OutlinedTextField(
-                        value = currentPassword,
-                        onValueChange = {
-                            currentPassword = normalize(it)
-                            error = null
-                        },
-                        label = { Text("当前${target.passwordName}") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = keyboardOptions,
-                        isError = error != null || externalError != null,
-                        supportingText = if (error != null || externalError != null) {
-                            { Text(error ?: externalError.orEmpty()) }
-                        } else {
-                            null
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
                 OutlinedTextField(
                     value = password,
                     onValueChange = {
@@ -4612,9 +4348,9 @@ private fun SecurityPasswordEditDialog(
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = keyboardOptions,
-                    isError = error != null || externalError != null,
-                    supportingText = if (error != null || externalError != null) {
-                        { Text(error ?: externalError.orEmpty()) }
+                    isError = error != null,
+                    supportingText = if (error != null) {
+                        { Text(error.orEmpty()) }
                     } else {
                         null
                     },
@@ -4624,24 +4360,39 @@ private fun SecurityPasswordEditDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = !busy,
                 onClick = {
                     error = when {
-                        target == SecurityPasswordTarget.PRIVACY && hasPassword && currentPassword.isBlank() -> "请输入当前隐私密码"
                         password.isBlank() || confirmation.isBlank() -> "请完整输入两次密码"
                         simpleMode && password.length != 4 -> "数字密码必须是 4 位"
                         password != confirmation -> "两次输入的密码不一致"
                         else -> null
                     }
-                    if (error == null) {
-                        onSave(currentPassword.takeIf { target == SecurityPasswordTarget.PRIVACY && hasPassword }, password)
+                    if (error != null || busy) return@TextButton
+                    if (target == SecurityPasswordTarget.APP) {
+                        onSave(password)
+                    } else {
+                        val currentPin = oldPin
+                        val newPin = password
+                        busy = true
+                        scope.launch {
+                            val hash = withContext(Dispatchers.Default) {
+                                if (folderHash != null && !FolderPin.matches(currentPin, folderHash)) null
+                                else FolderPin.create(newPin)
+                            }
+                            when {
+                                hash == null -> error = "当前隐私锁密码错误"
+                                withContext(Dispatchers.IO) { prefs.saveFolderPinHash(hash) } -> onSave(newPin)
+                                else -> error = "密码保存失败，请重试"
+                            }
+                            busy = false
+                        }
                     }
                 },
             ) { Text("保存") }
         },
         dismissButton = {
             Row {
-                if (hasPassword) {
+                if (hasPassword && target == SecurityPasswordTarget.APP) {
                     TextButton(onClick = onRemoveRequest) {
                         Text("移除密码", color = MaterialTheme.colorScheme.error)
                     }
@@ -4657,8 +4408,6 @@ private fun SecurityPasswordClearDialog(
     target: SecurityPasswordTarget,
     passwordInputMode: PrefsManager.PasswordInputMode,
     savedPasswordHash: String?,
-    busy: Boolean = false,
-    externalError: String? = null,
     onDismiss: () -> Unit,
     onConfirmed: (String) -> Unit,
 ) {
@@ -4688,9 +4437,9 @@ private fun SecurityPasswordClearDialog(
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = keyboardOptions,
-                    isError = error != null || externalError != null,
-                    supportingText = if (error != null || externalError != null) {
-                        { Text(error ?: externalError.orEmpty()) }
+                    isError = error != null,
+                    supportingText = if (error != null) {
+                        { Text(error.orEmpty()) }
                     } else {
                         null
                     },
@@ -4700,7 +4449,6 @@ private fun SecurityPasswordClearDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = !busy,
                 onClick = {
                     error = when {
                         password.isBlank() -> "请输入当前密码"

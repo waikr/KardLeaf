@@ -1,5 +1,7 @@
 package com.kangle.kardleaf.data.repository.note
 
+import com.kangle.kardleaf.data.repository.MarkorPassword
+import com.kangle.kardleaf.data.repository.isJenc
 import android.content.Context
 import android.os.SystemClock
 import androidx.documentfile.provider.DocumentFile
@@ -11,11 +13,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 
-internal class NoteContentCache(private val context: Context) {
-    private data class CachedText(
+internal class NoteContentCache(private val context: Context, private val markor: MarkorPassword) {
+    private class CachedText(
         val lastModified: Long,
         val length: Long,
         val text: String,
+        val password: String? = null,
     )
 
     private data class CacheObservation(
@@ -58,20 +61,22 @@ internal class NoteContentCache(private val context: Context) {
     private var eventsSinceSnapshot = 0
     private var lastLoggedPeakEntryChars = 0
 
-    suspend fun read(file: DocumentFile, bypassCache: Boolean = false): String? =
+    suspend fun read(file: DocumentFile, bypassCache: Boolean = false, reportFailure: Boolean = false): String? =
         withContext(Dispatchers.IO) {
             val startMs = SystemClock.elapsedRealtime()
             val pathKey = file.uri.toString()
+            val name = file.name ?: return@withContext null
+            if (name.isJenc() && !markor.configured) return@withContext null
             val lastModified = file.lastModified()
             val length = file.length()
-            KardLeafLog.d(LARGE_NOTE_OPEN_TRACE_TAG, "repo readText start name=${file.name} length=$length lastModified=$lastModified bypassCache=$bypassCache uri=$pathKey")
-            KardLeafLog.d(OPEN_PATH_PROBE_TAG, "external readText start name=${file.name} length=$length lastModified=$lastModified bypassCache=$bypassCache uri=$pathKey")
+            KardLeafLog.d(LARGE_NOTE_OPEN_TRACE_TAG, "repo readText start name=$name length=$length lastModified=$lastModified bypassCache=$bypassCache uri=$pathKey")
+            KardLeafLog.d(OPEN_PATH_PROBE_TAG, "external readText start name=$name length=$length lastModified=$lastModified bypassCache=$bypassCache uri=$pathKey")
 
             if (!bypassCache) {
                 var observation: CacheObservation? = null
                 val cached = mutex.withLock {
                     entries[pathKey]
-                        ?.takeIf { it.lastModified == lastModified && it.length == length }
+                        ?.takeIf { it.lastModified == lastModified && it.length == length && (it.password == null || markor.accepts(it.password)) }
                         ?.also {
                             hitCount++
                             observation = snapshotIfDueLocked(it.text.length, pathHash(pathKey))
@@ -109,7 +114,7 @@ internal class NoteContentCache(private val context: Context) {
                     var observation: CacheObservation? = null
                     val cached = mutex.withLock {
                         entries[pathKey]
-                            ?.takeIf { it.lastModified == lastModified && it.length == length }
+                            ?.takeIf { it.lastModified == lastModified && it.length == length && (it.password == null || markor.accepts(it.password)) }
                             ?.also {
                                 hitCount++
                                 observation = snapshotIfDueLocked(it.text.length, pathHash(pathKey))
@@ -130,6 +135,14 @@ internal class NoteContentCache(private val context: Context) {
                         }
                         logObservation(observation)
                     }
+                    if (name.isJenc()) {
+                        val bytes = context.contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
+                            ?: return@readTextLock null
+                        val opened = markor.open(bytes)
+                        val plain = opened.bytes.decodeToString(throwOnInvalidSequence = true)
+                        put(pathKey, lastModified, length, plain, opened.password)
+                        return@readTextLock plain
+                    }
                     var text = readFromUri(file)
                     if (text != null && text.isEmpty() && length > 0L) {
                         KardLeafLog.w(LARGE_NOTE_OPEN_TRACE_TAG, "repo readText empty result for non-empty file, retry name=${file.name} length=$length elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
@@ -142,6 +155,7 @@ internal class NoteContentCache(private val context: Context) {
                             put(pathKey, lastModified, length, text)
                         } else {
                             KardLeafLog.w(LARGE_NOTE_OPEN_TRACE_TAG, "repo readText skipped caching suspicious empty text name=${file.name} length=$length")
+                            return@readTextLock null
                         }
                         KardLeafLog.d(LARGE_NOTE_OPEN_TRACE_TAG, "repo readText done name=${file.name} fileLength=$length textLen=${text.length} elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
                         KardLeafLog.d(OPEN_PATH_PROBE_TAG, "external readText done name=${file.name} fileLength=$length textLen=${text.length} elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
@@ -151,6 +165,8 @@ internal class NoteContentCache(private val context: Context) {
                         null
                     }
                 } catch (e: Exception) {
+                    mutex.withLock { entries.remove(pathKey)?.let { totalChars -= it.text.length } }
+                    if (reportFailure && name.isJenc()) throw e
                     KardLeafLog.e(LARGE_NOTE_OPEN_TRACE_TAG, "repo readText failed name=${file.name} length=$length", e)
                     KardLeafLog.e("RoomNoteRepository", "Exception reading markdown.", e)
                     null
@@ -173,10 +189,17 @@ internal class NoteContentCache(private val context: Context) {
         }
     }
 
-    suspend fun update(file: DocumentFile, text: String) =
-        put(file.uri.toString(), file.lastModified(), file.length(), text)
+    suspend fun password(file: DocumentFile): String {
+        val path = file.uri.toString()
+        mutex.withLock { entries[path]?.password }?.let { if (markor.accepts(it)) return it }
+        checkNotNull(read(file)) { "无法读取原文件的加密密码" }
+        return checkNotNull(mutex.withLock { entries[path]?.password }) { "请重新打开加密笔记" }
+    }
 
-    private suspend fun put(pathKey: String, lastModified: Long, length: Long, text: String) {
+    suspend fun update(file: DocumentFile, text: String, password: String? = null) =
+        put(file.uri.toString(), file.lastModified(), file.length(), text, password)
+
+    private suspend fun put(pathKey: String, lastModified: Long, length: Long, text: String, password: String? = null) {
         val observation = mutex.withLock {
             putCount++
             var evicted = false
@@ -189,7 +212,7 @@ internal class NoteContentCache(private val context: Context) {
                     removedCurrentMax = removed.text.length == maxEntryChars
                 }
             }
-            entries.put(pathKey, CachedText(lastModified, length, text))?.let { replaced ->
+            entries.put(pathKey, CachedText(lastModified, length, text, password))?.let { replaced ->
                 totalChars -= replaced.text.length.toLong()
                 replaceCount++
                 removedCurrentMax = removedCurrentMax || replaced.text.length == maxEntryChars

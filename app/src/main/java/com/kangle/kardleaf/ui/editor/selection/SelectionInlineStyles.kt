@@ -58,8 +58,8 @@ internal object SelectionInlineStyles {
                 else if (marker[0] == fence[0] && marker.length >= fence.length && content == marker) fence = ""
             }
             if (fence.isEmpty() && content.startsWith("\$\$") && Regex("""\$\$""").findAll(content).count() == 1) math = !math
-            // ponytail: conservative whole-line exclusion; use parser ranges if finer code/math selection is needed.
-            if (wasBlocked || fence.isNotEmpty() || math || yaml || marker != null || Regex("""[`$|]|\\(?:\(|\)|\[|\])|^( {4}|\t)|!\[|\]\(""").containsMatchIn(line)) {
+            // Inline code is excluded by its range below, including for font-size spans.
+            if (wasBlocked || fence.isNotEmpty() || math || yaml || marker != null || Regex("""[$|]|\\(?:\(|\)|\[|\])|^( {4}|\t)|!\[|\]\(""").containsMatchIn(line)) {
                 blocked.add(Interval(offset, offset + line.length + 1))
             }
             val prefix = Regex("""^[ \t]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?|(?:>[ \t]*)+)""").find(line)?.value

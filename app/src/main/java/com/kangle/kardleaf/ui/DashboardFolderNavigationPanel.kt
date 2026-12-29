@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -91,6 +92,7 @@ private fun folderNavigationPathSummary(paths: Collection<String>): String =
 
 @Composable
 internal fun FolderNavigationPanel(
+    unlocked: Boolean,
     labels: List<String>,
     notes: List<Note>,
     currentFilter: MainViewModel.NoteFilter,
@@ -151,14 +153,18 @@ internal fun FolderNavigationPanel(
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     fun openRenameDialog(path: String) {
+        if (!FolderLock.canAccess(path, unlocked)) {
+            errorMessage = "请先解锁分类"
+            return
+        }
         renameDialog = FolderNavigationNameDialogState(
             title = "编辑",
             confirmText = "保存",
-            initialName = path.substringAfterLast('/'),
+            initialName = FolderLock.displayName(path),
             onConfirm = { name ->
                 val newPath = navigationJoinFolderPath(
                     navigationParentFolderPath(path),
-                    name,
+                    FolderLock.renamedLeaf(path, name),
                 )
                 when {
                     newPath == path -> Unit
@@ -481,7 +487,7 @@ internal fun FolderNavigationPanel(
         AlertDialog(
             onDismissRequest = { deleteFolderPath = null },
             title = { Text("删除分类") },
-            text = { Text("确定删除“$path”及其子级分类和内容吗？") },
+            text = { Text("确定删除“" + FolderLock.displayPath(path) + "”及其子级分类和内容吗？") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -570,13 +576,13 @@ private fun folderNavigationPalette(): FolderNavigationPalette {
 internal fun FolderNavigationToolbarActions(
     editMode: Boolean,
     showTags: Boolean,
-    onCreateFolder: () -> Unit,
+    onCreateFolder: (() -> Unit)?,
     onEditToggle: () -> Unit,
     onSwitch: () -> Unit,
 ) {
     val palette = folderNavigationPalette()
     val haptic = LocalHapticFeedback.current
-    if (editMode) {
+    if (editMode && onCreateFolder != null) {
         IconButton(
             onClick = {
                 onCreateFolder()
@@ -1537,11 +1543,11 @@ private fun panelDirectChildFolders(
     val result = actualChildPaths
         .sortedWith(
             compareBy<String> { orderIndex[it] ?: Int.MAX_VALUE }
-                .thenBy { it.substringAfterLast('/').lowercase() },
+                .thenBy { FolderLock.displayName(it).lowercase() },
         )
         .map { path ->
             FolderChipData(
-                name = path.substringAfterLast('/'),
+                name = FolderLock.displayName(path),
                 path = path,
             )
         }
@@ -1556,19 +1562,10 @@ private fun navigationDirectChildFolderPaths(
     labels: List<String>,
     parent: String,
 ): List<String> {
-    val prefix = parent.takeIf { it.isNotBlank() }?.let { "$it/" }.orEmpty()
-    return labels
-        .asSequence()
-        .filter { it.startsWith(prefix) && it != parent }
-        .map { it.removePrefix(prefix) }
-        .filter { it.isNotBlank() && !it.contains('/') }
-        .map { child -> navigationJoinFolderPath(parent, child) }
-        .distinct()
-        .toList()
+    return labels.filter { it.isNotBlank() && FolderLock.parent(it) == parent }.distinct()
 }
 
-internal fun navigationParentFolderPath(path: String): String =
-    path.substringBeforeLast('/', missingDelimiterValue = "")
+internal fun navigationParentFolderPath(path: String): String = FolderLock.parent(path)
 
 private fun navigationJoinFolderPath(
     parent: String,

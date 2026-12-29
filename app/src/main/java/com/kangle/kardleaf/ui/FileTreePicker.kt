@@ -1,5 +1,6 @@
 package com.kangle.kardleaf.ui
 
+import com.kangle.kardleaf.data.repository.FolderLock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -56,7 +57,7 @@ internal fun <T> buildFileTreePickerNodes(entries: List<Pair<String, T>>): List<
     val paths = valuesByPath.keys.toList()
     val children =
         paths.groupBy { path ->
-            path.substringBeforeLast('/', missingDelimiterValue = "")
+            FolderLock.parent(path)
                 .takeIf(paths::contains)
                 .orEmpty()
         }
@@ -69,7 +70,7 @@ internal fun <T> buildFileTreePickerNodes(entries: List<Pair<String, T>>): List<
                 add(
                     FileTreePickerNode(
                         id = path,
-                        label = path.substringAfterLast('/'),
+                        label = FolderLock.displayName(path),
                         value = valuesByPath.getValue(path),
                         depth = depth,
                         parentId = parentPath.takeIf(String::isNotBlank),

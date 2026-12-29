@@ -62,10 +62,23 @@
         return declarations.length ? '<span style="' + declarations.join(';') + '">' : '<span>';
     }
 
+    function sanitizeTaskCheckbox(rawHtml) {
+        const html = String(rawHtml || '').trim();
+        const checkbox = /^<\s*input\s+class\s*=\s*(["'])task-list-item-checkbox\1(?:\s+checked\s*=\s*(["'])\2)?(?:\s+disabled\s*=\s*(["'])\3)?\s*type\s*=\s*(["'])checkbox\4\s*>$/i.test(html);
+        if (!checkbox) return null;
+        return '<input class="task-list-item-checkbox"' +
+            (/\schecked\s*=/i.test(html) ? ' checked=""' : '') +
+            (/\sdisabled\s*=/i.test(html) ? ' disabled=""' : '') +
+            ' type="checkbox">';
+    }
+
     function sanitize(rawHtml) {
         const html = String(rawHtml || '');
         const trimmed = html.trim();
         if (/^<\s*\/\s*span\s*>$/i.test(trimmed)) return '</span>';
+
+        const checkbox = sanitizeTaskCheckbox(trimmed);
+        if (checkbox) return checkbox;
 
         const opening = sanitizeOpeningSpan(trimmed);
         if (opening) return opening;

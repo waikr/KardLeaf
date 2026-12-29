@@ -156,6 +156,7 @@ fun SearchFilterToolbar(
     viewModel: MainViewModel,
     showCategoryStrip: Boolean = false,
     onCategoryStripToggle: () -> Unit = {},
+    onSearchScopeChanged: (String) -> Unit = {},
 ) {
     val query by viewModel.searchQuery.collectAsState()
     val options by viewModel.searchOptions.collectAsState()
@@ -255,16 +256,46 @@ fun SearchFilterToolbar(
             SearchToolbarButton(
                 selected = options.matchTitle,
                 contentDescription = localizedText("匹配标题", "Match title"),
-                onClick = { viewModel.setSearchMatchTitle(!options.matchTitle) },
+                onClick = {
+                    val enabled = viewModel.setSearchMatchTitle(!options.matchTitle)
+                    if (enabled != options.matchTitle) {
+                        onSearchScopeChanged(
+                            if (enabled) {
+                                localizedText("开启匹配标题", "Title matching enabled")
+                            } else {
+                                localizedText("关闭匹配标题", "Title matching disabled")
+                            },
+                        )
+                    }
+                },
             ) {
-                Text(localizedText("标题", "Title"), style = MaterialTheme.typography.labelLarge)
+                Icon(
+                    imageVector = searchMatchTitleIcon,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
             }
             SearchToolbarButton(
                 selected = options.matchContent,
                 contentDescription = localizedText("匹配正文", "Match body"),
-                onClick = { viewModel.setSearchMatchContent(!options.matchContent) },
+                onClick = {
+                    val enabled = viewModel.setSearchMatchContent(!options.matchContent)
+                    if (enabled != options.matchContent) {
+                        onSearchScopeChanged(
+                            if (enabled) {
+                                localizedText("开启匹配正文", "Body matching enabled")
+                            } else {
+                                localizedText("关闭匹配正文", "Body matching disabled")
+                            },
+                        )
+                    }
+                },
             ) {
-                Text(localizedText("正文", "Body"), style = MaterialTheme.typography.labelLarge)
+                Icon(
+                    imageVector = searchMatchBodyIcon,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
             }
         }
     }

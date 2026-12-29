@@ -1,7 +1,15 @@
 package com.kangle.kardleaf.data.repository
 
+import com.kangle.kardleaf.data.task.TaskMarkdownStore
+import com.kangle.kardleaf.data.sync.SyncGate
+import com.kangle.kardleaf.data.sync.VaultFiles
+import com.kangle.kardleaf.data.sync.VaultExportProgress
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import com.kangle.kardleaf.data.utils.EditorOpenSession
 import com.kangle.kardleaf.data.utils.KardLeafLog
+import com.kangle.kardleaf.data.utils.EditorBackTrace
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -33,8 +41,6 @@ import com.kangle.kardleaf.data.database.NoteRemarkDao
 import com.kangle.kardleaf.data.database.NoteRemarkEntity
 import com.kangle.kardleaf.data.database.NoteHistoryDao
 import com.kangle.kardleaf.data.database.NoteHistoryEntity
-import com.kangle.kardleaf.data.database.PrivacyNoteDao
-import com.kangle.kardleaf.data.database.PrivacyNoteEntity
 import com.kangle.kardleaf.data.model.AppConfig
 import com.kangle.kardleaf.data.model.HistoryCleanupPreview
 import com.kangle.kardleaf.data.model.Note
@@ -56,9 +62,6 @@ import com.kangle.kardleaf.ui.DrawingSidecarClassification
 import com.kangle.kardleaf.ui.DrawingSidecarError
 import com.kangle.kardleaf.ui.findSearchMatch
 import com.kangle.kardleaf.data.repository.note.NoteContentCache
-import com.kangle.kardleaf.data.repository.note.NoteBackupManager
-import com.kangle.kardleaf.data.repository.note.NotePrivacyStore
-import com.kangle.kardleaf.data.repository.note.PrivacyVaultCrypto
 import com.kangle.kardleaf.data.repository.note.NoteHistoryStore
 import com.kangle.kardleaf.data.repository.note.NoteRecordExternalBackup
 import kotlinx.coroutines.CancellationException
@@ -103,7 +106,6 @@ import android.util.LruCache
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
 
@@ -244,7 +246,7 @@ class RoomNoteRepository(
         private const val WIKILINK_REBUILD_V17_KEY = "rebuild_v17_done"
         private const val TRASH_FILE_MARKER = ".__kardleaf_trash__"
         private const val ARCHIVE_ROOT_PATH = ".KardLeaf/Archive"
-        private const val TASK_STORE_FOLDER = ".KardLeaf"
+        private const val TASK_STORE_FOLDER = FolderLock.SYSTEM_FOLDER
         private const val TASK_STORE_FILE = "任务清单.md"
         private val MERGE_MANAGED_METADATA_KEYS = setOf(
             NoteFormatUtils.KARDLEAF_ID_KEY,
@@ -263,29 +265,30 @@ class RoomNoteRepository(
     private val noteDao: NoteDao = database.noteDao()
     private val labelDao: LabelDao = database.labelDao()
     private val noteHistoryDao: NoteHistoryDao = database.noteHistoryDao()
-    private val privacyNoteDao: PrivacyNoteDao = database.privacyNoteDao()
     private val noteRemarkDao: NoteRemarkDao = database.noteRemarkDao()
     private val noteLinkDao: NoteLinkDao = database.noteLinkDao()
-    private val backupManager = NoteBackupManager(noteHistoryDao, noteRemarkDao, prefsManager)
-    private val privacyStore = NotePrivacyStore(context, privacyNoteDao,
-        onExternalWrite = { prefsManager.getRootUri()?.let(prefsManager.s3Preferences::markDirty) })
+    private val markor = MarkorPassword(context)
     private val historyStore = NoteHistoryStore(noteHistoryDao, prefsManager)
     private val recordExternalBackup = NoteRecordExternalBackup(
+        markor = markor,
+        notePassword = { note ->
+            val file = checkNotNull(findNoteDocumentDirectFirst(note, "record-password")) { "找不到加密笔记" }
+            textCache.password(file)
+        },
         context = context,
         database = database,
         historyDao = noteHistoryDao,
         remarkDao = noteRemarkDao,
         onExternalWrite = {
             lastLocalWriteElapsedMs = SystemClock.elapsedRealtime()
-            prefsManager.getRootUri()?.let(prefsManager.s3Preferences::markDirty)
+            prefsManager.getRootUri()?.let(prefsManager.syncPreferences::markDirty)
         },
-        externalReadOnly = { preserveExternalRecordsForS3() },
-        externalRefreshPaused = { pendingS3Refresh() },
+        externalRefreshPaused = { pendingSyncRefresh() },
     )
+    private var appConfig = AppConfig()
     private var rootDir: DocumentFile? = null
     private var rootTreeUri: Uri? = null
     private var rootDocumentId: String? = null
-    private var appConfig = AppConfig()
 
     private data class FileSignature(
         val lastModified: Long,
@@ -306,23 +309,19 @@ class RoomNoteRepository(
         val fallbackReason: String? = null,
     )
 
-    private val refreshMutex = Mutex()
     // ponytail: one vault-wide queue keeps dependent SAF mutations ordered; use keyed locks only if measured throughput requires it.
-    private val fileTreeMutationMutex = com.kangle.kardleaf.data.sync.S3SyncGate.fileMutex
+    private val fileTreeMutationMutex = SyncGate.fileMutex
     private val heatmapStatsMutex = Mutex()
     private val heatmapStatsPrefs = context.getSharedPreferences(HEATMAP_STATS_PREFS, Context.MODE_PRIVATE)
     private val wikilinkPrefs = context.getSharedPreferences(WIKILINK_PREFS, Context.MODE_PRIVATE)
     private val _libraryCharacterCount = MutableStateFlow(readCachedLibraryCharacterCount())
     val libraryCharacterCount: StateFlow<Long?> = _libraryCharacterCount.asStateFlow()
-    private val pendingRefresh = AtomicBoolean(false)
-    private val pendingRefreshForceReload = AtomicBoolean(false)
     private val refreshGeneration = AtomicLong(0L)
-    private val completedRefreshResult = MutableStateFlow(RefreshResult(generation = 0L, success = false))
     private val indexingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val noteLinkSourceLocks = ConcurrentHashMap<String, Mutex>()
     private val noteLinkSourceVersions = ConcurrentHashMap<String, AtomicLong>()
     private val noteLinkResolutionMutex = Mutex()
-    private val textCache = NoteContentCache(context)
+    private val textCache = NoteContentCache(context, markor)
     private val fileSignatures = mutableMapOf<String, FileSignature>()
     private val flowEmissionCounts = ConcurrentHashMap<String, Int>()
     private val roomContentAuditKeys = ConcurrentHashMap<String, Boolean>()
@@ -350,8 +349,8 @@ class RoomNoteRepository(
         KardLeafLog.d(STARTUP_PERF_TRACE_TAG, message)
     }
 
-    private fun markWebDavRealtimeLocalDirty() {
-        prefsManager.markWebDavRealtimeLocalDirty()
+    private fun markSyncDirty() {
+        prefsManager.markSyncDirty()
     }
 
     private fun logFlowEmission(name: String, size: Int, elapsedMs: Long) {
@@ -432,8 +431,8 @@ class RoomNoteRepository(
         uriString: String,
         scanImmediately: Boolean,
         scanWhenDatabaseEmpty: Boolean,
-    ): Boolean {
-        return try {
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
             val uri = Uri.parse(uriString)
 
             // Validate permission first
@@ -452,13 +451,15 @@ class RoomNoteRepository(
             val canRead = docFile?.canRead() == true
             if (resolvedRoot == null || docFile == null || !canRead) {
                 KardLeafLog.e("RoomNoteRepository", "Root folder is not readable or null: $uriString")
-                return false
+                return@withContext false
             }
 
+            automaticEncryption.value = emptySet()
+            markor.bind(uriString)
+            clearTextCache()
             rootDir = docFile
             rootTreeUri = resolvedRoot.treeUri
             rootDocumentId = resolvedRoot.documentId
-            privacyStore.onRootChanged(docFile)
             resolvedImageReferenceCache.evictAll()
             invalidateThumbnailCaches()
             synchronized(imageDataUriCache) { imageDataUriCache.evictAll() }
@@ -497,7 +498,7 @@ class RoomNoteRepository(
 
         return context.contentResolver.persistedUriPermissions
             .asSequence()
-            .filter { it.isReadPermission }
+            .filter { it.isReadPermission && it.uri.authority == uri.authority }
             .mapNotNull { permission -> resolveRootDocumentFromTreeUri(permission.uri, requestedDocumentId) }
             .firstOrNull()
     }
@@ -551,8 +552,27 @@ class RoomNoteRepository(
         runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
             ?: runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
 
+    internal val foldersUnlocked = MutableStateFlow(false)
+
+    internal fun canRead(path: String) = FolderLock.canAccess(path, foldersUnlocked.value)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun visibleNotes(query: (Boolean) -> Flow<List<NoteEntity>>): Flow<List<NoteEntity>> =
+        foldersUnlocked.flatMapLatest { unlocked -> query(unlocked) }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal fun markdownTaskSources() = foldersUnlocked.flatMapLatest { unlocked ->
+        database.taskDao().observeMarkdownTaskSources(unlocked)
+    }
+
+    private fun visibleLink(link: NoteLinkEntity) =
+        canRead(link.sourcePath) && canRead(link.targetPath.orEmpty())
+
+    private fun Flow<List<NoteLinkEntity>>.visibleLinks() =
+        combine(foldersUnlocked) { links, _ -> links.filter(::visibleLink) }
+
     override fun getAllNotes(): Flow<List<Note>> {
-        return noteDao.getAllActiveNotes().map { entities ->
+        return visibleNotes { noteDao.getAllActiveNotes(it) }.map { entities ->
             logLightweightListQueryOnce("activeNotes", entities.size)
             val startMs = SystemClock.elapsedRealtime()
             val result = entities.map { it.toNote() }
@@ -582,7 +602,7 @@ class RoomNoteRepository(
 
             val startedAt = SystemClock.elapsedRealtime()
             KardLeafLog.d(HEATMAP_STATS_TAG, "library character count start")
-            val notes = noteDao.getAllNoteMetadataSync().filter { !it.isTrashed }
+            val notes = noteDao.getAllNoteMetadataSync().filter { !it.isTrashed && !FolderLock.contains(it.folder) }
             var characterCount = 0L
             var countedFiles = 0
             var missingFiles = 0
@@ -647,7 +667,7 @@ class RoomNoteRepository(
     }
 
     override fun getAllNotesWithArchive(): Flow<List<Note>> {
-        return noteDao.getAllNotesWithArchive().map { entities ->
+        return visibleNotes { noteDao.getAllNotesWithArchive(it) }.map { entities ->
             logLightweightListQueryOnce("allNotesWithArchive", entities.size)
             val startMs = SystemClock.elapsedRealtime()
             val result = entities.map { it.toNote() }
@@ -657,28 +677,28 @@ class RoomNoteRepository(
     }
 
     override fun getFavoriteNotes(): Flow<List<Note>> {
-        return noteDao.getFavoriteNotes().map { entities ->
+        return visibleNotes { noteDao.getFavoriteNotes(it) }.map { entities ->
             logLightweightListQueryOnce("favoriteNotes", entities.size)
             entities.map { it.toNote() }
         }
     }
 
     fun getTrashedNotes(): Flow<List<Note>> {
-        return noteDao.getTrashedNotes().map { entities ->
+        return visibleNotes { noteDao.getTrashedNotes(it) }.map { entities ->
             logLightweightListQueryOnce("trashedNotes", entities.size)
             entities.map { it.toNote() }
         }
     }
 
     fun getArchivedNotes(): Flow<List<Note>> {
-        return noteDao.getArchivedNotes().map { entities ->
+        return visibleNotes { noteDao.getArchivedNotes(it) }.map { entities ->
             logLightweightListQueryOnce("archivedNotes", entities.size)
             entities.map { it.toNote() }
         }
     }
 
     fun getNotesByFolder(folder: String): Flow<List<Note>> {
-        return noteDao.getNotesByFolder(folder).map { entities ->
+        return visibleNotes { noteDao.getNotesByFolder(folder, it) }.map { entities ->
             logLightweightListQueryOnce("notesByFolder", entities.size)
             val startMs = SystemClock.elapsedRealtime()
             val result = entities.map { it.toNote() }
@@ -689,7 +709,7 @@ class RoomNoteRepository(
 
     fun getNotesByFolderRecursive(folder: String): Flow<List<Note>> {
         val normalized = folder.trimEnd('/')
-        return noteDao.getNotesByFolderRecursive(normalized, "$normalized/%").map { entities ->
+        return visibleNotes { noteDao.getNotesByFolderRecursive(normalized, "$normalized/%", it) }.map { entities ->
             logLightweightListQueryOnce("notesByFolderRecursive", entities.size)
             val startMs = SystemClock.elapsedRealtime()
             val result = entities.map { it.toNote() }
@@ -704,18 +724,14 @@ class RoomNoteRepository(
         KardLeafLog.d(YAML_TAG_TRACE_TAG, message)
     }
 
-    fun getYamlTags(): Flow<List<String>> =
-        noteDao.getAllYamlTagRows().map { rows ->
-            val result = rows.flatMap { NoteFormatUtils.tagsFromStorage(it) }
-                .distinctBy { it.lowercase(Locale.ROOT) }
-                .sortedWith(compareBy(java.lang.String.CASE_INSENSITIVE_ORDER) { it })
-            logYamlTagTrace("getYamlTags rows=${rows.size} result=$result")
-            result
-        }
+    fun getYamlTags(): Flow<List<String>> = getAllNotesWithArchive().map { notes ->
+        notes.flatMap { it.tags }.distinctBy { it.lowercase(Locale.ROOT) }
+            .sortedWith(compareBy(java.lang.String.CASE_INSENSITIVE_ORDER) { it })
+    }
 
     fun getNotesByYamlTag(tag: String): Flow<List<Note>> {
         val needle = NoteFormatUtils.tagsToStorage(listOf(tag))
-        return noteDao.getNotesByYamlTag(needle).map { entities ->
+        return visibleNotes { noteDao.getNotesByYamlTag(needle, it) }.map { entities ->
             logLightweightListQueryOnce("notesByYamlTag", entities.size)
             entities.map { it.toNote() }
         }
@@ -726,6 +742,7 @@ class RoomNoteRepository(
         tags: Collection<String>,
     ): Boolean =
         withContext(Dispatchers.IO) {
+            if (!canRead(notePath)) return@withContext false
             val entity = noteDao.getNoteShellByPath(notePath)
             if (entity == null) {
                 logYamlTagTrace("updateNoteTags missing entity path=$notePath inputTags=${NoteFormatUtils.normalizeTags(tags)}")
@@ -744,11 +761,12 @@ class RoomNoteRepository(
         updatedAtMs: Long,
     ): Note? =
         withContext(Dispatchers.IO) {
+            if (!canRead(notePath)) return@withContext null
             val entity = noteDao.getNoteShellByPath(notePath) ?: return@withContext null
             val file = findNoteDocumentDirectFirst(entity, traceReason = "updateNoteTimestamps")
                 ?: findDocumentByPath(notePath, traceReason = "updateNoteTimestamps.fallbackPath")
                 ?: return@withContext null
-            val rawContent = readText(file)
+            val rawContent = readTextOrNull(file) ?: return@withContext null
             val frontMatter = NoteFormatUtils.parseFrontMatter(rawContent)
             val note = entity.toNote(
                 updatedAtMs = NoteFormatUtils.extractUpdatedAt(frontMatter),
@@ -777,7 +795,7 @@ class RoomNoteRepository(
             val oldNormalized = NoteFormatUtils.normalizeTags(listOf(oldTag)).firstOrNull() ?: return@withContext false
             val newNormalized = NoteFormatUtils.normalizeTags(listOf(newTag)).firstOrNull() ?: return@withContext false
             if (oldNormalized.equals(newNormalized, ignoreCase = true)) return@withContext false
-            val entities = noteDao.getNotesByYamlTagSync(NoteFormatUtils.tagsToStorage(listOf(oldNormalized)))
+            val entities = noteDao.getNotesByYamlTagSync(NoteFormatUtils.tagsToStorage(listOf(oldNormalized))).filter { canRead(it.filePath) }
             var changed = false
             entities.forEach { entity ->
                 val updatedTags = NoteFormatUtils.tagsFromStorage(entity.yamlTags)
@@ -790,7 +808,7 @@ class RoomNoteRepository(
     suspend fun deleteYamlTag(tag: String): Boolean =
         withContext(Dispatchers.IO) {
             val normalized = NoteFormatUtils.normalizeTags(listOf(tag)).firstOrNull() ?: return@withContext false
-            val entities = noteDao.getNotesByYamlTagSync(NoteFormatUtils.tagsToStorage(listOf(normalized)))
+            val entities = noteDao.getNotesByYamlTagSync(NoteFormatUtils.tagsToStorage(listOf(normalized))).filter { canRead(it.filePath) }
             var changed = false
             entities.forEach { entity ->
                 val updatedTags = NoteFormatUtils.tagsFromStorage(entity.yamlTags)
@@ -804,12 +822,13 @@ class RoomNoteRepository(
         entity: NoteEntity,
         tags: Collection<String>,
     ): Boolean = fileTreeMutationMutex.withLock {
+        if (!canRead(entity.filePath) || !readyForWrite(entity.filePath)) return@withLock false
         val file = findNoteDocument(entity)
         if (file == null) {
             logYamlTagTrace("writeYamlTags fileNotFound path=${entity.filePath} title=${entity.title} inputTags=${NoteFormatUtils.normalizeTags(tags)} dbTags=${NoteFormatUtils.tagsFromStorage(entity.yamlTags)}")
             return@withLock false
         }
-        val rawContent = readText(file)
+        val rawContent = readTextOrNull(file) ?: return@withLock false
         val frontMatter = NoteFormatUtils.parseFrontMatter(rawContent)
         val normalizedTags = NoteFormatUtils.normalizeTags(tags)
         val rawTags = NoteFormatUtils.extractTags(frontMatter)
@@ -831,12 +850,11 @@ class RoomNoteRepository(
         logYamlTagTrace(
             "writeYamlTags prepared path=${entity.filePath} outputTags=$outputTags outputLen=${fullContent.length}",
         )
-        context.contentResolver.openOutputStream(file.uri, "wt")?.use { outputStream ->
-            OutputStreamWriter(outputStream).use { writer -> writer.write(fullContent) }
-        } ?: return@withLock false
+        val password = if (entity.fileName.isJenc()) textCache.password(file) else null
+        writeNoteText(file, entity.fileName, fullContent, password)
 
         lastLocalWriteElapsedMs = SystemClock.elapsedRealtime()
-        updateTextCache(file, fullContent)
+        textCache.update(file, fullContent, password)
         val writtenLastModified = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
         noteDao.insertNote(
             entity.copy(
@@ -849,7 +867,7 @@ class RoomNoteRepository(
             ),
         )
         fileSignatures[entity.filePath] = FileSignature(writtenLastModified, file.length())
-        markWebDavRealtimeLocalDirty()
+        markSyncDirty()
         logYamlTagTrace(
             "writeYamlTags done path=${entity.filePath} savedDbTags=${NoteFormatUtils.tagsFromStorage(NoteFormatUtils.tagsToStorage(normalizedTags))} lastModified=$writtenLastModified length=${file.length()}",
         )
@@ -861,6 +879,7 @@ class RoomNoteRepository(
             fileTreeMutationMutex.withLock {
                 val root = rootDir ?: return@withLock false
                 val path = normalizeFolderPath(name)
+                if (!canRead(path) || !FolderLock.canCreateLabel(path)) return@withLock false
                 if (path.isBlank()) return@withLock false
                 val parentPath = path.substringBeforeLast("/", missingDelimiterValue = "")
                 val folderName = path.substringAfterLast("/")
@@ -874,7 +893,7 @@ class RoomNoteRepository(
                     if (existing == null) runCatching { directory.delete() }
                     return@withLock false
                 }
-                if (existing == null) markWebDavRealtimeLocalDirty()
+                if (existing == null) markSyncDirty()
                 true
             }
         }
@@ -883,6 +902,7 @@ class RoomNoteRepository(
         withContext(Dispatchers.IO) {
             fileTreeMutationMutex.withLock {
                 val root = rootDir ?: return@withLock false
+                if (!canModifyFolder(name)) return@withLock false
                 val count = noteDao.countNotesInFolder(name)
                 if (count > 0) return@withLock false
 
@@ -893,7 +913,7 @@ class RoomNoteRepository(
                 }
 
                 labelDao.delete(name)
-                markWebDavRealtimeLocalDirty()
+                markSyncDirty()
                 true
             }
         }
@@ -903,7 +923,7 @@ class RoomNoteRepository(
             fileTreeMutationMutex.withLock {
                 val root = rootDir ?: return@withLock false
                 val folder = normalizeFolderPath(name)
-                if (folder.isBlank()) return@withLock false
+                if (folder.isBlank() || !canModifyFolder(folder)) return@withLock false
 
                 val folderPrefix = "$folder/%"
                 val entities = noteDao.getNoteShellsInFolderTree(folder)
@@ -919,22 +939,139 @@ class RoomNoteRepository(
 
                 deleteFolder(root, folder)
                 labelDao.deleteTree(folder, folderPrefix)
-                markWebDavRealtimeLocalDirty()
+                markSyncDirty()
                 true
             }
         }
 
-    override suspend fun renameLabel(
+    override suspend fun renameLabel(oldName: String, newName: String): Boolean =
+        renameLabel(oldName, newName) { _, _ -> }
+
+    internal suspend fun renameLabel(
         oldName: String,
         newName: String,
+        progress: (Int, Int) -> Unit,
     ): Boolean =
         withContext(Dispatchers.IO) {
             fileTreeMutationMutex.withLock {
-                renameLabelLocked(oldName, newName)
+                val managedPath = TaskMarkdownStore.managedNotePath(prefsManager)
+                if (managedPath.startsWith("$oldName/") && FolderLock.contains(newName)) return@withLock false
+                if (!canRead(oldName) || !canRead(newName) || !FolderLock.canRelocate(oldName, newName)) return@withLock false
+                if (!FolderLock.isRoot(oldName) && !canModifyFolder(oldName)) return@withLock false
+                val encrypt = !FolderLock.encrypted(oldName) && FolderLock.encrypted(newName)
+                if (FolderLock.contains(newName) || FolderLock.contains(oldName)) checkConversionReady()
+                if (encrypt) check(markor.saved.isNotEmpty()) { "请先添加文件加密密码" }
+                val entering = !FolderLock.contains(oldName) && FolderLock.contains(newName)
+                if (!renameLabelLocked(oldName, newName, changingLock = entering)) return@withLock false
+                if (encrypt) encryptFolderAfterMove(newName, progress)
+                true
             }
         }
 
-    private suspend fun renameLabelLocked(oldName: String, newName: String): Boolean {
+    private suspend fun canModifyFolder(path: String): Boolean {
+        if (path.isBlank() || !canRead(path) || FolderLock.isRoot(path) ||
+            FolderLock.inPrivateFolder(path) || path == TASK_STORE_FOLDER) return false
+        return getLabels().first().none { FolderLock.isRoot(it) && it.startsWith("$path/") }
+    }
+
+    private fun checkConversionReady() {
+        check(markor.root == prefsManager.getRootUri() && !_isIndexing.value && !pendingSyncRefresh()) {
+            "请等待笔记库刷新完成后重试"
+        }
+        check(prefsManager.markorBatch(markor.root) == null) { "请先完成上次中断的转换" }
+    }
+
+    internal val protectionError = MutableStateFlow<String?>(null)
+
+    // A failed conversion must leave the actual protected path in the UI and on disk.
+    private suspend fun encryptFolderAfterMove(path: String, progress: (Int, Int) -> Unit) {
+        try {
+            val result = convertMarkorLocked(path, true, true, progress = progress)
+            if (!result.success) protectionError.value = result.message
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            protectionError.value = "分类已移动，加密未完成。请检查加密密码和存储权限后刷新笔记库。"
+        }
+    }
+
+    internal suspend fun changeFolderLock(
+        path: String,
+        strategy: FolderProtection,
+        newPassword: String? = null,
+        progress: (Int, Int) -> Unit,
+    ): String = withContext(Dispatchers.IO) {
+        fileTreeMutationMutex.withLock {
+            check(foldersUnlocked.value) { "请先解锁隐私仓库" }
+            checkConversionReady()
+            val destination = protectionDestination(path, strategy)
+            val adding = !FolderLock.isRoot(path)
+            if (adding && strategy == FolderProtection.Encrypted) {
+                if (newPassword != null) {
+                    check(markor.saved.isEmpty()) { "默认密码已变更，请重新选择分类" }
+                    setMarkorPasswordsLocked(listOf(newPassword), refreshIndex = true)
+                    check(foldersUnlocked.value) { "密码已保存，请重新解锁隐私仓库后加密分类" }
+                }
+                check(markor.saved.isNotEmpty()) { "请先添加文件加密密码" }
+            }
+            if (!adding && FolderLock.encrypted(path)) {
+                val result = convertMarkorLocked(path, true, false, progress = progress)
+                check(result.success) { result.message }
+            } else {
+                applyProtectionRename(path, destination)
+                if (adding && strategy == FolderProtection.Encrypted) encryptFolderAfterMove(destination, progress)
+            }
+            destination
+        }
+    }
+
+    private suspend fun protectionDestination(path: String, strategy: FolderProtection): String {
+        val root = checkNotNull(rootDir) { "请先打开笔记库" }
+        val trash = prefsManager.getTrashFolderName()
+        val destination = checkNotNull(FolderLock.destination(path, trash, strategy)) { "此分类不支持更改保护方式" }
+        val labels = getLabels().first()
+        check(path in labels) { "未找到分类，请刷新笔记库" }
+        check(labels.none { FolderLock.isRoot(it) && it.startsWith("$path/") }) { "请先解除子分类的保护" }
+        check(!TaskMarkdownStore.managedNotePath(prefsManager).startsWith("$path/")) {
+            "请先在任务设置中将全局任务清单移出这个分类"
+        }
+        val parent = checkNotNull(findFolder(root, FolderLock.parent(path))) { "找不到父目录" }
+        val leaf = destination.substringAfterLast('/')
+        check(parent.listFiles().none { it.name.equals(leaf, ignoreCase = true) }) {
+            "目标已有同名文件或分类，请先重命名"
+        }
+        return destination
+    }
+
+    private suspend fun applyProtectionRename(path: String, destination: String) {
+        withContext(kotlinx.coroutines.NonCancellable) {
+            check(renameLabelLocked(path, destination, changingLock = true)) {
+                "分类改名失败，请刷新并检查文件权限或同名冲突"
+            }
+            clearTextCache()
+        }
+    }
+
+    // This is only needed for previously archived notes outside the folder. Move documents
+    // natively, without reading or rewriting Markdown. Keep the local archive readable on failure.
+    private fun prepareFolderArchives(root: DocumentFile, notes: List<NoteEntity>) {
+        val archived = notes.filter { it.isArchived && !it.isTrashed }
+        if (archived.isEmpty()) return
+        val global = getArchiveFolder(root, create = false)
+        val directories = mutableMapOf<String, DocumentFile>()
+        for (note in archived) {
+            val local = directories.getOrPut(note.folder) {
+                checkNotNull(getOrCreateFolder(root, joinPath(note.folder, "Archived"))) { "无法准备分类归档目录" }
+            }
+            val existing = local.findFile(note.fileName)
+            if (existing?.isFile == true) continue
+            check(existing == null) { "分类归档目录中有同名文件夹" }
+            val source = checkNotNull(global?.findFile(note.fileName)?.takeIf { it.isFile }) { "找不到原归档，请刷新笔记库后重试" }
+            val moved = relocateDocument(source, checkNotNull(global), local, note.fileName, note.fileName)
+            check(moved != null && moved.name == note.fileName) { "无法移动已有归档，请先恢复归档笔记再锁定" }
+        }
+    }
+
+    private suspend fun renameLabelLocked(oldName: String, newName: String, changingLock: Boolean = false): Boolean {
         val startedAt = SystemClock.elapsedRealtime()
         val root = rootDir ?: return false
         val oldPath = normalizeFolderPath(oldName)
@@ -947,10 +1084,17 @@ class RoomNoteRepository(
         val newSegment = newPath.substringAfterLast("/")
         val sameParent = oldParent == newParent
         val sourceParent = findFolder(root, oldParent) ?: return false
-        val targetParent = findFolder(root, newParent) ?: return false
+        val targetParent = if (sameParent) sourceParent else findFolder(root, newParent) ?: return false
         val folder = sourceParent.findFile(oldSegment)?.takeIf { it.isDirectory } ?: return false
         if (targetParent.findFile(newSegment)?.uri?.let { it != folder.uri } == true) return false
         val affectedNotes = noteDao.getNoteShellsInFolderTree(oldPath).filter { sameParent || !it.isTrashed }
+
+        val trashParent = if (sameParent) getTrashRoot(root, create = false)?.let { findFolder(it, oldParent) } else null
+        val trashFolder = trashParent?.findFile(oldSegment)?.takeIf { it.isDirectory && it.name != newSegment }
+        if (changingLock) {
+            check(trashParent?.findFile(newSegment) == null) { "回收站中存在同名分类，请先处理冲突" }
+            prepareFolderArchives(root, affectedNotes)
+        }
 
         val safStartedAt = SystemClock.elapsedRealtime()
         val relocatedFolder = runCatching {
@@ -959,8 +1103,6 @@ class RoomNoteRepository(
             KardLeafLog.e(FILE_TREE_TRACE_TAG, "relocate folder SAF failed oldHash=${oldPath.hashCode()}", it)
         }.getOrNull() ?: return false
 
-        val trashParent = if (sameParent) getTrashRoot(root, create = false)?.let { findFolder(it, oldParent) } else null
-        val trashFolder = trashParent?.findFile(oldSegment)?.takeIf { it.isDirectory && it.name != newSegment }
         val trashRenamed = if (trashParent != null && trashFolder != null) {
             runCatching { renameFolderDocument(trashParent, trashFolder, oldSegment, newSegment) }.getOrDefault(false)
         } else {
@@ -974,6 +1116,7 @@ class RoomNoteRepository(
                 FILE_TREE_TRACE_TAG,
                 "relocate trash mirror failed oldHash=${oldPath.hashCode()} activeRolledBack=$rolledBack",
             )
+            if (changingLock) check(rolledBack) { "回收站改名失败，目录回退未完成，请检查并刷新" }
             return false
         }
 
@@ -1004,10 +1147,11 @@ class RoomNoteRepository(
         }.isSuccess
 
         if (!roomSucceeded) {
-            runCatching { relocateDocument(relocatedFolder, targetParent, sourceParent, newSegment, oldSegment) }
-            if (trashRenamed && trashParent != null) {
-                trashParent.findFile(newSegment)?.let { runCatching { renameFolderDocument(trashParent, it, newSegment, oldSegment) } }
-            }
+            val restored = runCatching { relocateDocument(relocatedFolder, targetParent, sourceParent, newSegment, oldSegment) }.getOrNull()
+            val trashRestored = !trashRenamed || (trashParent != null && runCatching {
+                trashParent.findFile(newSegment)?.let { renameFolderDocument(trashParent, it, newSegment, oldSegment) }
+            }.getOrNull() == true)
+            if (changingLock) check(restored != null && trashRestored) { "目录回退未完成，请检查笔记库并刷新" }
             return false
         }
 
@@ -1020,11 +1164,32 @@ class RoomNoteRepository(
             )
         }
         remapFileTreeCaches(oldPath, newPath)
-        val affectedTargets = affectedNotes.flatMap { note ->
-            listOf(note.filePath, remapTreePath(note.filePath, oldPath, newPath))
+        // The drawer and privacy manager both rename directories through this path.
+        val parentOrder = prefsManager.getFolderDisplayOrder(oldParent)
+        if (oldPath in parentOrder) {
+            val updated = if (sameParent) parentOrder.map { if (it == oldPath) newPath else it } else parentOrder - oldPath
+            prefsManager.saveFolderDisplayOrder(oldParent, updated)
         }
-        indexingScope.launch { runCatching { reconcileWikilinkTargets(affectedTargets) } }
-        markWebDavRealtimeLocalDirty()
+        val start = prefsManager.getDefaultStartLabel()
+        if (start == oldPath || start.startsWith("$oldPath/")) prefsManager.saveDefaultStartLabel(remapTreePath(start, oldPath, newPath))
+        for (folderPath in getLabels().first()) {
+            if (folderPath != newPath && !folderPath.startsWith("$newPath/")) continue
+            val previous = remapTreePath(folderPath, newPath, oldPath)
+            val order = prefsManager.getFolderDisplayOrder(previous)
+            if (order.isNotEmpty()) {
+                prefsManager.saveFolderDisplayOrder(folderPath, order.map { remapTreePath(it, oldPath, newPath) })
+                prefsManager.clearFolderDisplayOrder(previous)
+            }
+        }
+        val affectedTargets = affectedNotes.flatMap { note ->
+            val newNotePath = remapTreePath(note.filePath, oldPath, newPath)
+            if (changingLock) listOf(note.filePath, newNotePath, note.title, note.fileName)
+            else listOf(note.filePath, newNotePath)
+        }
+        indexingScope.launch {
+            fileTreeMutationMutex.withLock { runCatching { reconcileWikilinkTargets(affectedTargets) } }
+        }
+        markSyncDirty()
         KardLeafLog.d(
             FILE_TREE_TRACE_TAG,
             "rename folder repo done oldHash=${oldPath.hashCode()} notes=${affectedNotes.size} " +
@@ -1044,6 +1209,7 @@ class RoomNoteRepository(
     private suspend fun renameNoteFileLocked(notePath: String, requestedTitle: String): String {
         val root = rootDir ?: return ""
         val oldPath = normalizeFolderPath(notePath)
+        if (!canRead(oldPath) || !readyForWrite(oldPath)) return ""
         val oldEntity = noteDao.getNoteShellByPath(oldPath) ?: return ""
         val folderPath = oldPath.substringBeforeLast("/", missingDelimiterValue = "")
         val oldFileName = oldPath.substringAfterLast("/")
@@ -1055,12 +1221,13 @@ class RoomNoteRepository(
 
         val baseTitle = NoteFormatUtils.sanitizeMarkdownFileBaseName(requestedTitle)
         var finalTitle = baseTitle
-        var finalFileName = "$finalTitle.md"
+        val suffix = oldFileName.noteSuffix()
+        var finalFileName = finalTitle + suffix
         var target = siblings.firstOrNull { it.name == finalFileName }
         var counter = 1
         while (target != null && target.uri != source.uri) {
             finalTitle = "$baseTitle($counter)"
-            finalFileName = "$finalTitle.md"
+            finalFileName = finalTitle + suffix
             target = siblings.firstOrNull { it.name == finalFileName }
             counter++
         }
@@ -1101,16 +1268,9 @@ class RoomNoteRepository(
         prefsManager.replaceFavoriteNotePath(oldPath, newPath)
         fileSignatures.remove(oldPath)?.let { fileSignatures[newPath] = it }
         syncRecordStoreAfterKeyChange(movedHistory, movedRemarks, oldPath, newPath)
-        val affectedTargets = listOf(
-            oldEntity.title,
-            oldEntity.fileName,
-            oldPath,
-            finalTitle,
-            finalFileName,
-            newPath,
-        )
+        val affectedTargets = oldEntity.renamedWikilinkTargets(newPath, finalFileName, finalTitle)
         indexingScope.launch { runCatching { reconcileWikilinkTargets(affectedTargets) } }
-        markWebDavRealtimeLocalDirty()
+        markSyncDirty()
         return newPath
     }
 
@@ -1129,7 +1289,13 @@ class RoomNoteRepository(
         val oldFolder = oldPath.substringBeforeLast("/", missingDelimiterValue = "")
         val fileName = oldPath.substringAfterLast("/")
         val normalizedTarget = normalizeFolderPath(targetFolder)
+        if (FolderLock.contains(normalizedTarget) && oldPath == TaskMarkdownStore.managedNotePath(prefsManager)) return ""
+        if (!canRead(oldPath) || !canRead(normalizedTarget)) return ""
         val newPath = resolveFileTreeMovePath(oldPath, normalizedTarget) ?: return ""
+        if (FolderLock.encrypted(normalizedTarget) && !fileName.isJenc()) {
+            return moveNotesLocked(listOf(oldEntity.toNote()), normalizedTarget, false, false, false)
+                .singleOrNull()?.newPath.orEmpty()
+        }
         val logicalSourceParent = findFolder(root, oldFolder) ?: return ""
         val source = findNoteDocumentByDirectUri(oldEntity, "file-tree-move")
             ?: logicalSourceParent.findFile(fileName)?.takeIf { it.isFile }
@@ -1181,7 +1347,7 @@ class RoomNoteRepository(
         fileSignatures.remove(oldPath)?.let { fileSignatures[newPath] = it }
         syncRecordStoreAfterKeyChange(movedHistory, movedRemarks, oldPath, newPath)
         indexingScope.launch { runCatching { reconcileWikilinkTargets(listOf(oldPath, newPath)) } }
-        markWebDavRealtimeLocalDirty()
+        markSyncDirty()
         return newPath
     }
 
@@ -1205,6 +1371,7 @@ class RoomNoteRepository(
      * A normal getNote() call can still run afterwards to verify the file version.
      */
     suspend fun getCachedNote(id: String): Note? {
+        if (!canRead(id)) return null
         return withContext(Dispatchers.IO) {
             val startMs = SystemClock.elapsedRealtime()
             KardLeafLog.d(LARGE_NOTE_OPEN_TRACE_TAG, "repo getCachedNote start path=$id")
@@ -1233,7 +1400,9 @@ class RoomNoteRepository(
     suspend fun getNoteForEditor(
         id: String,
         openSession: EditorOpenSession? = null,
+        reportFailure: Boolean = false,
     ): Note? {
+        if (!canRead(id)) return null
         return withContext(Dispatchers.IO) {
             val startMs = SystemClock.elapsedRealtime()
             KardLeafLog.d(
@@ -1248,6 +1417,7 @@ class RoomNoteRepository(
             )
             // Editor opening should load metadata from Room and full text from the
             // markdown file, instead of selecting a huge cached content column.
+            val openedRoot = rootDir
             val entityQueryStartMs = SystemClock.elapsedRealtime()
             val entity = noteDao.getNoteShellByPath(id) ?: run {
                 KardLeafLog.w(LARGE_NOTE_OPEN_TRACE_TAG, "repo getNoteForEditor no entity path=$id elapsed=${SystemClock.elapsedRealtime() - startMs}ms entityQueryElapsed=${SystemClock.elapsedRealtime() - entityQueryStartMs}ms")
@@ -1305,7 +1475,19 @@ class RoomNoteRepository(
                     "length=${file.length()} lastModified=${file.lastModified()} " +
                     "findFileElapsed=${SystemClock.elapsedRealtime() - findFileStartMs}ms totalElapsed=${SystemClock.elapsedRealtime() - startMs}ms",
             )
-            val readResult = readNoteFromFileForEditor(entity, file) ?: return@withContext null
+            val readResult = readNoteFromFileForEditor(entity, file, reportFailure, bypassCache = pendingSyncRefresh())
+                ?: return@withContext null
+            val latest = readResult.entity
+            if (entity.contentPreview != latest.contentPreview) {
+                fileTreeMutationMutex.withLock {
+                    // Only publish the file we just opened if no save or vault switch overtook the read.
+                    if (rootDir === openedRoot && canRead(id) && noteDao.getNoteShellByPath(id) == entity) {
+                        noteDao.insertNote(latest)
+                        fileSignatures[id] = FileSignature(latest.lastModifiedMs, file.length())
+                        scheduleNoteLinkIndex(latest)
+                    }
+                }
+            }
             val result =
                 readResult.entity.toNote(
                     noteType = readResult.noteType,
@@ -1338,17 +1520,18 @@ class RoomNoteRepository(
     }
 
     override suspend fun getNote(id: String): Note? {
-        return withContext(Dispatchers.IO) {
+        if (!canRead(id)) return null
+        return withContext(Dispatchers.IO) { fileTreeMutationMutex.withLock {
             // Do not SELECT * here. This method is also used by editor side panels
             // and external-open paths, and large cached content can exceed CursorWindow.
-            val entity = noteDao.getNoteShellByPath(id) ?: return@withContext null
+            val entity = noteDao.getNoteShellByPath(id) ?: return@withLock null
             val file = findNoteDocumentDirectFirst(entity, traceReason = "getNote")
                 ?: findDocumentByPath(id, traceReason = "getNote.fallbackPath")
                 ?: run {
-                    return@withContext entity.toNote()
+                    return@withLock entity.toNote()
                 }
             val fileModified = file.lastModified()
-            val readResult = readNoteFromFileForEditor(entity, file) ?: return@withContext null
+            val readResult = readNoteFromFileForEditor(entity, file) ?: return@withLock null
             val updated = readResult.entity.copy(
                 lastModifiedMs = fileModified.takeIf { it > 0L } ?: System.currentTimeMillis(),
             )
@@ -1361,6 +1544,7 @@ class RoomNoteRepository(
                 sourceUrl = readResult.sourceUrl,
                 updatedAtMs = readResult.updatedAtMs,
             )
+        }
         }
     }
 
@@ -1385,7 +1569,7 @@ class RoomNoteRepository(
     suspend fun saveNote(
         note: Note,
         oldFile: java.io.File? = null,
-    ): String = fileTreeMutationMutex.withLock {
+    ): String = withNoteSavePriority {
         saveNoteInternal(note, oldFile, saveHistory = false, preferDirectLookup = false)
     }
 
@@ -1393,7 +1577,7 @@ class RoomNoteRepository(
         note: Note,
         oldFile: java.io.File?,
         saveHistory: Boolean,
-    ): String = fileTreeMutationMutex.withLock {
+    ): String = withNoteSavePriority {
         saveNoteInternal(note, oldFile, saveHistory, preferDirectLookup = false)
     }
 
@@ -1401,8 +1585,26 @@ class RoomNoteRepository(
         note: Note,
         oldFile: java.io.File? = null,
         saveHistory: Boolean = false,
-    ): String = fileTreeMutationMutex.withLock {
+    ): String = withNoteSavePriority {
         saveNoteInternal(note, oldFile, saveHistory, preferDirectLookup = true)
+    }
+
+    private suspend fun withNoteSavePriority(block: suspend () -> String): String {
+        val trace = currentCoroutineContext()[EditorBackTrace]
+        SyncGate.requestNoteSave()
+        trace?.mark("requestSave")
+        return fileTreeMutationMutex.withLock {
+            trace?.mark("fileLock")
+            // Restore the record baseline before mutating Room, even if the editor is still
+            // blocking task reconciliation. Never read a half-published record as a deletion.
+            if (recordExternalBackup.needsSyncReload()) withContext(Dispatchers.IO) {
+                val root = checkNotNull(prefsManager.getRootUri())
+                syncRoot(root)
+                check(!VaultFiles.requiresRecovery(context, root) &&
+                    recordExternalBackup.loadFromExternalStore(fromSync = true)) { "同步后的历史或备注尚未恢复" }
+            }
+            block()
+        }
     }
 
     override suspend fun mergeNotes(
@@ -1411,11 +1613,14 @@ class RoomNoteRepository(
     ): MergeNotesResult = withContext(Dispatchers.IO) {
         val orderedPaths = noteIds.map(::normalizeFolderPath).filter { it.isNotBlank() }.distinct()
         val sourceCount = (orderedPaths.size - 1).coerceAtLeast(0)
-        if (orderedPaths.size < 2) {
+        if (orderedPaths.size < 2 || (!orderedPaths.first().isJenc() && orderedPaths.any { it.isJenc() })) {
             return@withContext MergeNotesResult(sourceCount = sourceCount, failedSourceCount = sourceCount)
         }
 
-        val entitiesByPath = noteDao.getNoteShellsByPaths(orderedPaths).associateBy { it.filePath }
+        if (orderedPaths.any(FolderLock::contains) && TaskMarkdownStore.managedNotePath(prefsManager) in orderedPaths) {
+            return@withContext MergeNotesResult(sourceCount = sourceCount, failedSourceCount = sourceCount)
+        }
+        val entitiesByPath = noteDao.getNoteShellsByPaths(orderedPaths).filter { canRead(it.filePath) }.associateBy { it.filePath }
         if (entitiesByPath.size != orderedPaths.size) {
             return@withContext MergeNotesResult(sourceCount = sourceCount, failedSourceCount = sourceCount)
         }
@@ -1594,7 +1799,7 @@ class RoomNoteRepository(
             fileSignatures.remove(source.entity.filePath)
         }
         noteDao.deleteNotesByPaths(deletedPaths)
-        markWebDavRealtimeLocalDirty()
+        markSyncDirty()
         return deletedPaths
     }
 
@@ -1609,8 +1814,12 @@ class RoomNoteRepository(
     ): String =
         withContext(Dispatchers.IO) {
             val operationStartedAt = SystemClock.elapsedRealtime()
+            val trace = currentCoroutineContext()[EditorBackTrace]
+            trace?.mark("dispatchIO")
             val root = rootDir ?: return@withContext ""
             val folderName = normalizeFolderPath(note.folder)
+            if (FolderLock.contains(folderName) && oldFile?.path == TaskMarkdownStore.managedNotePath(prefsManager)) return@withContext ""
+            if (!canRead(folderName) && oldFile?.parent != folderName) return@withContext ""
 
             // Determine the actual root for searching/saving based on status
             val effectiveRoot =
@@ -1622,14 +1831,25 @@ class RoomNoteRepository(
             // A direct URI resolves to SingleDocumentFile, which cannot enumerate or create children.
             // Resolve the parent through the tree so findFile/createFile remain supported.
             var targetDir = getOrCreateFolder(effectiveRoot, folderName) ?: return@withContext ""
+            trace?.mark("targetFolder")
 
             if (note.isArchived && !note.isTrashed) {
-                targetDir = getArchiveFolder(root, create = true) ?: return@withContext ""
+                targetDir = targetDir.findFile("Archived")?.takeIf { it.findFile(oldFile?.name ?: note.file.name) != null }
+                    ?: getArchiveFolder(root, create = true, folderName) ?: return@withContext ""
             }
 
             val baseTitle = NoteFormatUtils.sanitizeMarkdownFileBaseName(note.title)
             var finalTitle = baseTitle
-            var finalFileName = "$finalTitle.md"
+            val originalSuffix = (oldFile ?: note.file).name.noteSuffix()
+            val suffix = FolderLock.targetName(folderName, originalSuffix)
+            val encryptOnMove = oldFile != null && originalSuffix != suffix
+            if (oldFile != null && !readyForWrite(oldFile.path)) return@withContext ""
+            if ((oldFile == null || encryptOnMove) && suffix.isJenc() && markor.saved.isEmpty()) {
+                protectionError.value = "未保存笔记，请先在设置 → 安全中添加加密密码。"
+                return@withContext ""
+            }
+            var finalFileName = finalTitle + suffix
+            if (suffix.isJenc() && !markor.configured) return@withContext ""
 
             var previousPath: String? = null
             var previousRawContent: String? = null
@@ -1639,10 +1859,12 @@ class RoomNoteRepository(
             var oldFileDoc: DocumentFile? = null
 
             if (oldFile != null) {
+                trace?.mark("checkTarget")
                 val oldName = oldFile.name
                 val oldParentName = normalizeFolderPath(oldFile.parent.orEmpty())
                 previousPath = joinPath(oldParentName, oldName)
                 val previousEntity = getFullNoteEntityByPathForAudit(previousPath, "save-history-snapshot")
+                trace?.mark("oldRoom")
                 previousRecordId = previousEntity?.recordId
                 previousDbTags = NoteFormatUtils.tagsFromStorage(previousEntity?.yamlTags)
                 logYamlTagTrace(
@@ -1657,10 +1879,14 @@ class RoomNoteRepository(
                     }
                 if (oldFileDoc == null) {
                     val folderDoc = findFolder(root, oldParentName)
-                    val trashDoc = getTrashRoot(root, create = false)?.let { findFolder(it, oldParentName) }
+                    trace?.mark("oldFolder")
+                    val trashRoot = getTrashRoot(root, create = false)
+                    trace?.mark("trashRoot")
+                    val trashDoc = trashRoot?.let { findFolder(it, oldParentName) }
+                    trace?.mark("trashFolder")
                     oldFileDoc = if (previousEntity?.isArchived == true) {
-                        findArchiveNoteDocument(root, oldName)
-                            ?: folderDoc?.findFile("Archived")?.findFile(oldName)
+                        folderDoc?.findFile("Archived")?.findFile(oldName)
+                            ?: findArchiveNoteDocument(root, oldName)
                     } else {
                         folderDoc?.findFile(oldName)
                             ?: folderDoc?.findFile("Pinned")?.findFile(oldName)
@@ -1669,8 +1895,11 @@ class RoomNoteRepository(
                     }
                 }
 
+                trace?.mark("findOldFile")
                 val historySnapshotContentSource = readHistorySnapshotContentSource(oldFileDoc)
+                trace?.mark("readOldFile")
                 previousRawContent = historySnapshotContentSource.rawContent
+                if ((oldName.isJenc() || encryptOnMove) && previousRawContent == null) return@withContext ""
                 previousRawTags = historySnapshotContentSource.tags
                 logYamlTagTrace(
                     "saveNote oldFileDoc path=$previousPath found=${oldFileDoc != null} oldRawLen=${previousRawContent?.length ?: -1} oldRawTags=$previousRawTags",
@@ -1686,6 +1915,7 @@ class RoomNoteRepository(
                         externalContent = historySnapshotContentSource.cleanContent,
                         externalFallbackReason = historySnapshotContentSource.fallbackReason,
                     )
+                    trace?.mark("historyDone")
                 }
             }
 
@@ -1702,7 +1932,7 @@ class RoomNoteRepository(
                 if (!fileConflict) break
 
                 finalTitle = "$baseTitle($counter)"
-                finalFileName = "$finalTitle.md"
+                finalFileName = finalTitle + suffix
                 filePath = joinPath(folderName, finalFileName)
                 targetFileDoc =
                     (if (preferDirectLookup) findDocumentByDirectUri(filePath, expectDirectory = false) else null)
@@ -1710,6 +1940,7 @@ class RoomNoteRepository(
                 counter++
             }
 
+            trace?.mark("findTargetFile")
             logYamlTagTrace(
                 "saveNote start targetPath=$filePath oldFile=${oldFile?.path} noteTitle=${note.title} noteTags=${note.tags} noteContentLen=${note.content.length} saveHistory=$saveHistory",
             )
@@ -1720,9 +1951,15 @@ class RoomNoteRepository(
                     "setupElapsed=${SystemClock.elapsedRealtime() - operationStartedAt}ms",
             )
 
+            val password = when {
+                !finalFileName.isJenc() -> null
+                encryptOnMove -> markor.default
+                oldFileDoc != null -> textCache.password(oldFileDoc)
+                else -> markor.saved.firstOrNull() ?: return@withContext ""
+            }
             val createdNewFile = targetFileDoc == null
             if (createdNewFile) {
-                targetFileDoc = targetDir.createFile("text/markdown", finalFileName)
+                targetFileDoc = targetDir.createFile(finalFileName.noteMime(), finalFileName)
             }
             val writableTarget = targetFileDoc ?: run {
                 KardLeafLog.e("RoomNoteRepository", "Failed to create note file: $filePath")
@@ -1737,6 +1974,7 @@ class RoomNoteRepository(
                     preferDirectLookup && targetMatchesOldFile && previousRawContent != null -> previousRawContent
                     else -> readText(writableTarget)
                 }
+            trace?.mark("readTargetFile")
             val targetFrontMatter = targetRawContent?.let(NoteFormatUtils::parseFrontMatter)
             val targetTags = targetFrontMatter?.let { NoteFormatUtils.extractTags(it) }.orEmpty()
             val existingContent =
@@ -1778,16 +2016,21 @@ class RoomNoteRepository(
             )
 
             val fileWriteStartedAt = SystemClock.elapsedRealtime()
+            trace?.mark("buildMarkdown")
             val writtenLastModified =
                 try {
-                    context.contentResolver.openOutputStream(writableTarget.uri, "wt")?.use { outputStream ->
-                        OutputStreamWriter(outputStream).use { writer ->
-                            writer.write(fullContent)
-                        }
-                    } ?: throw IOException("openOutputStream returned null")
+                    if (finalFileName.isJenc()) check(writableTarget.name == finalFileName)
+                    writeNoteText(writableTarget, finalFileName, fullContent, password)
+                    trace?.mark("writeMarkdown")
+                    if (encryptOnMove) {
+                        check(readTextOrNull(writableTarget, bypassCache = true) == fullContent) { "加密目标内容校验失败" }
+                        check(recordExternalBackup.refreshFromExternalIfChanged(requireAll = true)) { "历史或备注读取失败" }
+                        encryptMovedRecords(checkNotNull(previousPath), filePath, noteRecordId, checkNotNull(password))
+                    }
                     lastLocalWriteElapsedMs = SystemClock.elapsedRealtime()
-                    updateTextCache(writableTarget, fullContent)
+                    textCache.update(writableTarget, fullContent, password)
                     val modified = writableTarget.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                    trace?.mark("updateCache")
                     KardLeafLog.d(
                         SAVE_PATH_TRACE_TAG,
                         "repo file-written path=$filePath rawLen=${fullContent.length} rawHash=${fullContent.hashCode()} " +
@@ -1802,10 +2045,8 @@ class RoomNoteRepository(
                         writableTarget.delete()
                     } else if (existingContent != null) {
                         runCatching {
-                            context.contentResolver.openOutputStream(writableTarget.uri, "wt")?.use { outputStream ->
-                                OutputStreamWriter(outputStream).use { writer -> writer.write(existingContent) }
-                            } ?: throw IOException("rollback openOutputStream returned null")
-                            updateTextCache(writableTarget, existingContent)
+                            writeNoteText(writableTarget, finalFileName, existingContent, password)
+                            textCache.update(writableTarget, existingContent, password)
                             KardLeafLog.w(
                                 "RoomNoteRepository",
                                 "write failed; restored previous Markdown path=$filePath length=${existingContent.length}",
@@ -1863,7 +2104,9 @@ class RoomNoteRepository(
                     yamlTags = writtenYamlTags,
                 )
             val roomWriteStartedAt = SystemClock.elapsedRealtime()
+            trace?.mark("buildRow")
             noteDao.insertNote(entity)
+            trace?.mark("writeRoom")
             oldPathToRemove?.let { noteDao.deleteNoteByPath(it) }
             oldPathToRemove?.let { oldPath ->
                 val oldRecordId = previousRecordId ?: oldPath
@@ -1882,7 +2125,7 @@ class RoomNoteRepository(
                     "totalElapsed=${SystemClock.elapsedRealtime() - operationStartedAt}ms",
             )
             val writtenLength =
-                if (preferDirectLookup) {
+                if (preferDirectLookup && !filePath.isJenc()) {
                     fullContent.toByteArray(Charsets.UTF_8).size.toLong()
                 } else {
                     writableTarget.length()
@@ -1917,26 +2160,37 @@ class RoomNoteRepository(
             }
             prefsManager.setNotePinned(filePath, note.isPinned && !note.isArchived && !note.isTrashed)
             prefsManager.setNoteFavorite(filePath, note.isFavorite && !note.isTrashed)
-            markWebDavRealtimeLocalDirty()
+            if (previousPath == filePath) {
+                prefsManager.getRootUri()?.let { prefsManager.syncPreferences.markSaved(it, filePath) }
+            } else markSyncDirty()
             KardLeafLog.d(
                 SAVE_PATH_TRACE_TAG,
                 "repo saveNote done path=$filePath pathChanged=${previousPath != null && previousPath != filePath} " +
                     "totalElapsed=${SystemClock.elapsedRealtime() - operationStartedAt}ms",
             )
 
+            trace?.mark("saveTail")
             return@withContext filePath
         }
 
     override fun getNoteHistory(noteId: String): Flow<List<NoteHistory>> = flow {
-        val recordId = resolveNoteRecordId(noteId)
+        if (!canRead(noteId)) return@flow emit(emptyList())
+        val recordId = fileTreeMutationMutex.withLock { resolveNoteRecordId(noteId) }
         emitAll(historyStore.getHistory(recordId))
     }
 
-    override fun searchHistoryPreview(query: String): Flow<List<NoteHistory>> = historyStore.searchPreview(query)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    override fun searchHistoryPreview(query: String): Flow<List<NoteHistory>> =
+        foldersUnlocked.flatMapLatest { historyStore.searchPreview(query, it) }
 
-    override fun searchNoteMatches(
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    override fun searchNoteMatches(query: String, options: NoteSearchOptions): Flow<List<NoteSearchMatch>> =
+        foldersUnlocked.flatMapLatest { searchOrdinaryNoteMatches(query, options, it) }
+
+    private fun searchOrdinaryNoteMatches(
         query: String,
         options: NoteSearchOptions,
+        unlocked: Boolean,
     ): Flow<List<NoteSearchMatch>> {
         val safeQuery = query
         val searchStartMs = SystemClock.elapsedRealtime()
@@ -1954,7 +2208,7 @@ class RoomNoteRepository(
         }
         if (options == NoteSearchOptions() && safeQuery.all { it.code < 128 } && '\r' !in safeQuery && '\n' !in safeQuery) {
             val likeQuery = SearchQueryUtils.escapeLikePattern(safeQuery)
-            return noteDao.searchNoteMatches(safeQuery, likeQuery, SEARCH_RESULT_LIMIT).map { matches ->
+            return noteDao.searchNoteMatches(safeQuery, likeQuery, SEARCH_RESULT_LIMIT, unlocked).map { matches ->
                 val unpositioned = matches.count { it.startOffset < 0 }
                 KardLeafLog.d(
                     SEARCH_TRACE_TAG,
@@ -1984,9 +2238,9 @@ class RoomNoteRepository(
         // ponytail: advanced search scans cached note text; move to FTS only when large-vault profiling justifies it.
         val searchableNotes =
             if (options.matchTitle && !options.matchContent) {
-                noteDao.getAllSearchableNoteShells()
+                noteDao.getAllSearchableNoteShells(unlocked)
             } else {
-                noteDao.getAllSearchableNotes()
+                noteDao.getAllSearchableNotes(unlocked)
             }
         return searchableNotes.map { notes ->
             val matches =
@@ -2022,11 +2276,29 @@ class RoomNoteRepository(
         }.flowOn(Dispatchers.Default)
     }
 
-    suspend fun exportUserDataBackup(): String = backupManager.export()
-
-    suspend fun importUserDataBackup(json: String) {
-        backupManager.import(json)
-        recordExternalBackup.syncFullFromRoom()
+    internal suspend fun saveVaultSettings(
+        root: String, backupTarget: Uri? = null, progress: ((VaultExportProgress) -> Unit)? = null,
+    ) = withContext(Dispatchers.IO) {
+        val opened = checkNotNull(rootDir)
+        val requiresUnlock = backupTarget != null && prefsManager.folderPinHash() != null
+        val files = VaultFiles(context, root, opened, underscore = true, checkpoint = {
+            check(root == markor.root && rootDir === opened && !_isIndexing.value && !pendingSyncRefresh()) {
+                "请等待笔记库准备完成"
+            }
+            check(!requiresUnlock || foldersUnlocked.value) { "请先解锁隐私仓库" }
+        }, access = { applying, block ->
+            withSyncFileAccess(applying) {
+                check(root == prefsManager.getRootUri() && prefsManager.markorBatch(root) == null) {
+                    "请先完成分类加解密"
+                }
+                block()
+            }
+        })
+        val (filename, json) = DeviceSettings(prefsManager).snapshot(context)
+        files.saveConfiguration(filename, json)
+        if (backupTarget != null) {
+            files.backupTo(checkNotNull(DocumentFile.fromTreeUri(context, backupTarget)), ::canRead, progress)
+        }
     }
 
     fun getOutgoingWikilinks(notePath: String): Flow<List<NoteLinkEntity>> = flow {
@@ -2036,7 +2308,7 @@ class RoomNoteRepository(
         } else {
             val queryStartedAt = SystemClock.elapsedRealtime()
             emitAll(
-                noteLinkDao.getOutgoing(entity.filePath, entity.recordId).onEach { links ->
+                noteLinkDao.getOutgoing(entity.filePath, entity.recordId).visibleLinks().onEach { links ->
                     KardLeafLog.d(
                         "KardLeafWikiLinkTrace",
                         "outgoing sourcePath=${entity.filePath} occurrenceCount=${links.size} " +
@@ -2054,7 +2326,7 @@ class RoomNoteRepository(
         } else {
             val queryStartedAt = SystemClock.elapsedRealtime()
             emitAll(
-                noteLinkDao.getBacklinks(entity.recordId, entity.filePath).onEach { links ->
+                noteLinkDao.getBacklinks(entity.recordId, entity.filePath).visibleLinks().onEach { links ->
                     KardLeafLog.d(
                         "KardLeafBacklinkTrace",
                         "targetPath=${entity.filePath} sourceCount=${links.map { it.sourcePath }.distinct().size} " +
@@ -2066,14 +2338,14 @@ class RoomNoteRepository(
     }
 
     suspend fun getAllNoteLinks(): List<NoteLinkEntity> =
-        withContext(Dispatchers.IO) { noteLinkDao.getAllSync() }
+        withContext(Dispatchers.IO) { noteLinkDao.getAllSync().filter(::visibleLink) }
 
     suspend fun getWikilinkCandidates(query: String, limit: Int = 50): List<WikilinkCandidate> =
         withContext(Dispatchers.IO) {
             val needle = query.trim().lowercase(Locale.ROOT)
             noteDao.getAllNoteMetadataSync()
                 .asSequence()
-                .filter { !it.isTrashed }
+                .filter { !it.isTrashed && canRead(it.filePath) }
                 .map { entity ->
                     WikilinkCandidate(
                         id = entity.filePath,
@@ -2092,7 +2364,7 @@ class RoomNoteRepository(
     suspend fun resolveWikilinkTarget(target: String, sourcePath: String = ""): WikilinkResolution =
         withContext(Dispatchers.IO) {
             val lookupTarget = target.substringBefore('|').substringBefore('#').trim()
-            val metadata = noteDao.getAllNoteMetadataSync()
+            val metadata = noteDao.getAllNoteMetadataSync().filter { canRead(it.filePath) }
             val candidates = resolveWikilinkCandidates(lookupTarget, sourcePath, metadata)
             val result = when (candidates.size) {
                 0 -> WikilinkResolution(NoteLinkResolutionStatus.UNRESOLVED)
@@ -2225,32 +2497,24 @@ class RoomNoteRepository(
         )
     }
 
-    private suspend fun reconcileWikilinkTargets(targets: Collection<String>) = withContext(Dispatchers.IO) {
+    private suspend fun reconcileWikilinkTargets(targets: Collection<String>) {
         val normalizedTargets = targets.map(::normalizeObsidianTarget).filter { it.isNotBlank() }.toSet()
-        if (normalizedTargets.isEmpty()) return@withContext
-        val metadata = noteDao.getAllNoteMetadataSync()
-        normalizedTargets.forEach { normalized ->
-            noteLinkDao.getLinksToNormalized(normalized).forEach { link ->
-                val candidates = resolveWikilinkCandidates(link.targetNormalized, link.sourcePath, metadata)
-                val resolved = candidates.singleOrNull()
-                val status = when (candidates.size) {
-                    0 -> NoteLinkResolutionStatus.UNRESOLVED
-                    1 -> NoteLinkResolutionStatus.RESOLVED
-                    else -> NoteLinkResolutionStatus.AMBIGUOUS
-                }
-                noteLinkDao.update(link.copy(
-                    targetRecordId = resolved?.recordId,
-                    targetPath = resolved?.filePath,
-                    resolutionStatus = status,
-                ))
-            }
+        if (normalizedTargets.isEmpty()) return
+        reconcileWikilinkResolutions {
+            normalizedTargets.chunked(500).flatMap { noteLinkDao.getLinksToNormalized(it) }
         }
     }
 
-    private suspend fun reconcileAllWikilinkResolutions() = withContext(Dispatchers.IO) {
+    private suspend fun reconcileAllWikilinkResolutions() =
+        reconcileWikilinkResolutions { noteLinkDao.getAllSync() }
+
+    private suspend fun reconcileWikilinkResolutions(
+        loadLinks: suspend () -> List<NoteLinkEntity>,
+    ) = withContext(Dispatchers.IO) {
         noteLinkResolutionMutex.withLock {
+            val links = loadLinks()
+            if (links.isEmpty()) return@withLock
             val metadata = noteDao.getAllNoteMetadataSync()
-            val links = noteLinkDao.getAllSync()
             links.forEach { link ->
                 val candidates = resolveWikilinkCandidates(link.targetNormalized, link.sourcePath, metadata)
                 val resolved = candidates.singleOrNull()
@@ -2276,7 +2540,7 @@ class RoomNoteRepository(
     private suspend fun scheduleNoteLinkIndex(entity: NoteEntity) {
         val sourceKey = entity.filePath
         val version = noteLinkSourceVersions.getOrPut(sourceKey) { AtomicLong() }.incrementAndGet()
-        indexingScope.launch {
+        indexingScope.launch { fileTreeMutationMutex.withLock {
             runCatching {
                 indexNoteLinksForEntity(entity, version = version)
                 if (noteLinkSourceVersions[sourceKey]?.get() == version) {
@@ -2286,19 +2550,21 @@ class RoomNoteRepository(
                 KardLeafLog.e("KardLeafWikiLinkTrace", "index failed sourcePath=${entity.filePath}", error)
             }
         }
+        }
     }
 
-    override suspend fun deleteNoteHistory(historyId: Long) {
+    override suspend fun deleteNoteHistory(historyId: Long) { fileTreeMutationMutex.withLock {
         val noteId = noteHistoryDao.getHistoryById(historyId)?.noteId
         historyStore.delete(historyId)
         recordExternalBackup.syncHistory(noteId)
-    }
+    } }
 
     override suspend fun restoreNoteHistory(
         noteId: String,
         historyId: Long,
     ): String =
         withContext(Dispatchers.IO) {
+            if (!canRead(noteId)) return@withContext ""
             val current = noteDao.getNoteShellByPath(noteId) ?: return@withContext ""
             val recordId = resolveNoteRecordId(noteId)
             val history = noteHistoryDao.getHistoryById(historyId) ?: return@withContext ""
@@ -2313,82 +2579,48 @@ class RoomNoteRepository(
             saveNote(restored, current.toNote().file, saveHistory = true)
         }
 
-    override suspend fun getHistoryCleanupPreview(keep: Int): List<HistoryCleanupPreview> = historyStore.getCleanupPreview(keep)
+    private suspend fun privateRecordIds(): Set<String> =
+        if (foldersUnlocked.value) emptySet() else noteDao.getProtectedRecordIds().toSet()
+
+    override suspend fun getHistoryCleanupPreview(keep: Int): List<HistoryCleanupPreview> {
+        val hidden = privateRecordIds()
+        return historyStore.getCleanupPreview(keep).filter { canRead(it.noteId) && it.noteId !in hidden }
+    }
 
     override suspend fun cleanupOldHistoryVersions() {
-        historyStore.cleanupOldVersions()
-        recordExternalBackup.syncFullFromRoom()
+        fileTreeMutationMutex.withLock {
+            val hidden = privateRecordIds()
+            historyStore.cleanupOldVersions { canRead(it) && it !in hidden }
+            recordExternalBackup.syncFullFromRoom()
+        }
     }
-
-    // region 隐私空间笔记（外部 Vault 是唯一数据源；Room 仅作旧明文迁移源）
-    fun getAllPrivacyNotes(): Flow<List<PrivacyNoteEntity>> = privacyStore.getAll()
-
-    suspend fun hasPrivacyVault(): Boolean = privacyStore.hasVault()
-
-    suspend fun initializePrivacyVault(password: String) {
-        privacyStore.initialize(password)
-        prefsManager.savePrivacyPasswordHash(PrivacyVaultCrypto.legacyPasswordHash(password))
-    }
-
-    suspend fun unlockPrivacyVault(password: String) {
-        val passwordHash = PrivacyVaultCrypto.legacyPasswordHash(password)
-        privacyStore.unlock(password, legacyPasswordVerified = passwordHash == prefsManager.getPrivacyPasswordHash())
-        prefsManager.savePrivacyPasswordHash(passwordHash)
-    }
-
-    suspend fun changePrivacyVaultPassword(
-        currentPassword: String,
-        newPassword: String,
-    ) {
-        privacyStore.changePassword(
-            currentPassword = currentPassword,
-            newPassword = newPassword,
-            legacyPasswordVerified = PrivacyVaultCrypto.legacyPasswordHash(currentPassword) == prefsManager.getPrivacyPasswordHash(),
-        )
-        prefsManager.savePrivacyPasswordHash(PrivacyVaultCrypto.legacyPasswordHash(newPassword))
-    }
-
-    suspend fun removePrivacyVaultPassword(currentPassword: String) {
-        privacyStore.removePassword(
-            currentPassword,
-            legacyPasswordVerified = PrivacyVaultCrypto.legacyPasswordHash(currentPassword) == prefsManager.getPrivacyPasswordHash(),
-        )
-        prefsManager.savePrivacyPasswordHash(null)
-    }
-
-    internal suspend fun preparePrivacyBiometricUnlock(): NotePrivacyStore.BiometricUnlockRequest? =
-        privacyStore.prepareBiometricUnlock()
-
-    internal suspend fun unlockPrivacyVaultWithBiometric(request: NotePrivacyStore.BiometricUnlockRequest) =
-        privacyStore.unlockWithBiometric(request)
-
-    suspend fun lockPrivacyVault() = privacyStore.lock()
 
     fun getNoteRemarks(noteId: String): Flow<List<NoteRemark>> = flow {
-        val recordId = resolveNoteRecordId(noteId)
-        emitAll(
-            noteRemarkDao.getRemarks(recordId).map { remarks ->
-                remarks.map { it.toNoteRemark() }
-            },
-        )
+        if (!canRead(noteId)) return@flow emit(emptyList())
+        val recordId = fileTreeMutationMutex.withLock { resolveNoteRecordId(noteId) }
+        emitAll(noteRemarkDao.getRemarks(recordId).map { rows -> rows.map { it.toNoteRemark() } })
     }
 
     suspend fun getNoteFrontMatterProperties(noteId: String): List<NoteFormatUtils.FrontMatterProperty> =
         withContext(Dispatchers.IO) {
+            if (!canRead(noteId)) return@withContext emptyList()
             val entity = noteDao.getNoteShellByPath(noteId) ?: return@withContext emptyList()
             val file = findNoteDocumentDirectFirst(entity, traceReason = "getNoteFrontMatterProperties")
                 ?: findDocumentByPath(noteId, traceReason = "getNoteFrontMatterProperties.fallbackPath")
                 ?: return@withContext emptyList()
-            NoteFormatUtils.extractFrontMatterProperties(readText(file))
+            NoteFormatUtils.extractFrontMatterProperties(readTextOrNull(file) ?: return@withContext emptyList())
         }
 
 
     suspend fun getNoteTextStatsForProperties(noteId: String): NoteTextStats =
         withContext(Dispatchers.IO) {
+            if (!canRead(noteId)) return@withContext NoteTextStats()
             val entity = noteDao.getNoteShellByPath(noteId) ?: return@withContext NoteTextStats()
             val file = findNoteDocumentDirectFirst(entity, traceReason = "getNoteTextStatsForProperties")
                 ?: findDocumentByPath(noteId, traceReason = "getNoteTextStatsForProperties.fallbackPath")
-            if (file != null) {
+            if (file != null && noteId.isJenc()) {
+                NoteTextStats.fromText(readTextOrNull(file).orEmpty())
+            } else if (file != null) {
                 countTextStatsFromDocument(file)
             } else {
                 NoteTextStats.fromText(entity.contentPreview)
@@ -2410,9 +2642,9 @@ class RoomNoteRepository(
     }
 
     suspend fun addNoteRemark(noteId: String, content: String): String? =
-        withContext(Dispatchers.IO) {
-            if (noteId.isBlank() || content.isBlank()) return@withContext null
-            val recordId = resolveOrCreateNoteRecordIdForRemark(noteId)
+        withContext(Dispatchers.IO) { fileTreeMutationMutex.withLock {
+            if (noteId.isBlank() || content.isBlank()) return@withLock null
+            val recordId = resolveOrCreateNoteRecordIdForRemark(noteId) ?: return@withLock null
             val now = System.currentTimeMillis()
             noteRemarkDao.upsert(
                 NoteRemarkEntity(
@@ -2424,47 +2656,46 @@ class RoomNoteRepository(
             )
             recordExternalBackup.syncRemarks(recordId)
             recordId
-        }
+        } }
 
     suspend fun updateNoteRemark(
         remarkId: Long,
         content: String,
-    ) = withContext(Dispatchers.IO) {
-        if (remarkId <= 0L || content.isBlank()) return@withContext
+    ) = withContext(Dispatchers.IO) { fileTreeMutationMutex.withLock {
         noteRemarkDao.updateContent(
             id = remarkId,
             content = content,
             updatedAtMs = System.currentTimeMillis(),
         )
         recordExternalBackup.syncRemarks(noteRemarkDao.getRemarkById(remarkId)?.noteId)
-    }
+    } }
 
     suspend fun deleteNoteRemark(remarkId: Long) =
-        withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) { fileTreeMutationMutex.withLock {
             val noteId = noteRemarkDao.getRemarkById(remarkId)?.noteId
             noteRemarkDao.deleteById(remarkId)
             recordExternalBackup.syncRemarks(noteId)
-        }
+        } }
 
     suspend fun deleteNoteRemarks(noteId: String) =
-        withContext(Dispatchers.IO) {
-            if (noteId.isBlank()) return@withContext
+        withContext(Dispatchers.IO) { fileTreeMutationMutex.withLock {
+            if (noteId.isBlank()) return@withLock
             val recordId = resolveNoteRecordId(noteId)
             noteRemarkDao.deleteByNoteId(noteId)
             if (recordId != noteId) {
                 noteRemarkDao.deleteByNoteId(recordId)
             }
             recordExternalBackup.syncRemarks(noteId, recordId)
-        }
+        } }
 
     suspend fun getRemarkNoteSummaries(): List<NoteRecordSummary> =
         withContext(Dispatchers.IO) {
-            noteRemarkDao.getRemarkNoteSummaries()
+            noteRemarkDao.getRemarkNoteSummaries(foldersUnlocked.value).filter { canRead(it.noteId) }
         }
 
     suspend fun getHistoryNoteSummaries(): List<NoteRecordSummary> =
         withContext(Dispatchers.IO) {
-            noteHistoryDao.getHistoryNoteSummaries()
+            noteHistoryDao.getHistoryNoteSummaries(foldersUnlocked.value).filter { canRead(it.noteId) }
         }
 
     suspend fun resolveRecordNotePath(recordKey: String): String? =
@@ -2472,7 +2703,7 @@ class RoomNoteRepository(
             val key = recordKey.trim()
             if (key.isBlank()) return@withContext null
 
-            noteDao.getNoteShellByRecordKey(key)?.let { return@withContext it.filePath }
+            noteDao.getNoteShellByRecordKey(key)?.let { return@withContext it.filePath.takeIf(::canRead) }
 
             // 只在用户点击记录但缓存索引还没建立时做一次兜底扫描，避免打开设置页时卡住。
             noteDao.getAllNoteMetadataSync().forEach { metadata ->
@@ -2480,7 +2711,7 @@ class RoomNoteRepository(
                 val recordId = readKardLeafRecordId(file) ?: return@forEach
                 if (recordId == key) {
                     noteDao.updateRecordId(metadata.filePath, recordId)
-                    return@withContext metadata.filePath
+                    return@withContext metadata.filePath.takeIf(::canRead)
                 }
             }
             null
@@ -2488,6 +2719,11 @@ class RoomNoteRepository(
 
     private fun readKardLeafRecordId(file: DocumentFile): String? {
         return runCatching {
+            if (file.name.orEmpty().isJenc()) {
+                return@runCatching context.contentResolver.openInputStream(file.uri)?.use {
+                    NoteFormatUtils.extractKardLeafId(markor.decrypt(it.readBytes()).decodeToString())
+                }
+            }
             context.contentResolver.openInputStream(file.uri)?.use { inputStream ->
                 BufferedReader(inputStream.reader()).use { reader ->
                     val firstLine = reader.readLine() ?: return@use null
@@ -2507,56 +2743,6 @@ class RoomNoteRepository(
         }.getOrNull()
     }
 
-
-    suspend fun savePrivacyNote(id: Long, title: String, content: String): Long = privacyStore.save(id, title, content)
-
-    suspend fun moveNoteToPrivacy(
-        noteId: String,
-        titleOverride: String? = null,
-        contentOverride: String? = null,
-    ): Boolean =
-        withContext(Dispatchers.IO) {
-            val entity = getFullNoteEntityByPathForAudit(noteId, "move-note-to-privacy-fallback") ?: return@withContext false
-            val latestNote = getNote(noteId)
-            val title = titleOverride?.trim()?.takeIf { it.isNotBlank() }
-                ?: latestNote?.title?.takeIf { it.isNotBlank() }
-                ?: entity.title.ifBlank { entity.fileName.substringBeforeLast(".") }
-            val content = contentOverride ?: latestNote?.content ?: entity.content
-            if (title.isBlank() && content.isBlank()) return@withContext false
-
-            val privacyId = runCatching {
-                privacyStore.save(0L, title, content)
-            }.getOrElse { return@withContext false }
-            val sourceFile = findNoteDocument(entity)
-            if (sourceFile != null && !sourceFile.delete()) {
-                runCatching { privacyStore.delete(privacyId) }
-                return@withContext false
-            }
-            noteDao.deleteNoteByPath(noteId)
-            deleteNoteRecordsForPath(noteId, entity.recordId)
-            prefsManager.setNotePinned(noteId, false)
-            prefsManager.setNoteFavorite(noteId, false)
-            fileSignatures.remove(noteId)
-            markWebDavRealtimeLocalDirty()
-            true
-        }
-
-    suspend fun moveNotesToPrivacy(noteIds: List<String>): Int {
-        var movedCount = 0
-        noteIds.distinct().forEach { noteId ->
-            if (moveNoteToPrivacy(noteId)) {
-                movedCount++
-            }
-        }
-        return movedCount
-    }
-
-    suspend fun deletePrivacyNote(id: Long) = privacyStore.delete(id)
-
-    suspend fun exportPrivacyNotes(): String = privacyStore.export()
-
-    suspend fun importPrivacyNotes(json: String): Int = privacyStore.import(json)
-    // endregion
 
     override suspend fun deleteNote(id: String) {
         deleteNoteWithResult(id)
@@ -2579,7 +2765,7 @@ class RoomNoteRepository(
         if (requestedIds.isEmpty()) {
             return DeleteNotesResult(successIds = emptyList(), failedIds = emptyList())
         }
-        val entities = noteDao.getNoteShellsByPaths(requestedIds)
+        val entities = noteDao.getNoteShellsByPaths(requestedIds).filter { canRead(it.filePath) }
         if (entities.isEmpty()) {
             return DeleteNotesResult(successIds = emptyList(), failedIds = requestedIds)
         }
@@ -2589,7 +2775,7 @@ class RoomNoteRepository(
         if (successIds.isNotEmpty()) {
             successIds.forEach { prefsManager.setNotePinned(it, false) }
             successIds.forEach { prefsManager.setNoteFavorite(it, false) }
-            markWebDavRealtimeLocalDirty()
+            markSyncDirty()
         }
         val successSet = successIds.toSet()
 
@@ -2607,7 +2793,7 @@ class RoomNoteRepository(
                 return@withContext DeleteNotesResult(successIds = emptyList(), failedIds = emptyList())
             }
             val entitiesByPath = noteDao.getNoteShellsByPaths(requestedIds)
-                .filter { it.isTrashed }
+                .filter { it.isTrashed && canRead(it.filePath) }
                 .associateBy { it.filePath }
             val successIds = mutableListOf<String>()
 
@@ -2632,7 +2818,7 @@ class RoomNoteRepository(
                     deleteNoteRecordsForPath(it, recordId)
                 }
                 noteDao.deleteNotesByPaths(successIds)
-                markWebDavRealtimeLocalDirty()
+                markSyncDirty()
             }
             val successSet = successIds.toSet()
 
@@ -2643,24 +2829,25 @@ class RoomNoteRepository(
         }
 
     override suspend fun archiveNote(id: String) =
-        withContext(Dispatchers.IO) {
-            if (!moveNoteToSystemFolder(id, isArchive = true)) return@withContext
+        fileTreeMutationMutex.withLock { withContext(Dispatchers.IO) {
+            if (!canRead(id) || !moveNoteToSystemFolder(id, isArchive = true)) return@withContext
             noteDao.archiveNote(id)
-            markWebDavRealtimeLocalDirty()
-        }
+            markSyncDirty()
+        } }
 
     override suspend fun archiveNotes(noteIds: List<String>) =
-        withContext(Dispatchers.IO) {
-            val entities = noteDao.getNoteShellsByPaths(noteIds)
+        fileTreeMutationMutex.withLock { withContext(Dispatchers.IO) {
+            val entities = noteDao.getNoteShellsByPaths(noteIds).filter { canRead(it.filePath) }
             if (entities.isEmpty()) return@withContext
             val movedEntities = moveNoteEntitiesToSystemFolder(entities, isArchive = true)
             if (movedEntities.isEmpty()) return@withContext
             noteDao.archiveNotes(movedEntities.map { it.filePath })
-            markWebDavRealtimeLocalDirty()
-        }
+            markSyncDirty()
+        } }
 
     override suspend fun restoreNote(id: String) =
-        withContext(Dispatchers.IO) {
+        fileTreeMutationMutex.withLock { withContext(Dispatchers.IO) {
+            if (!canRead(id)) return@withContext
             val entity = noteDao.getNoteShellByPath(id) ?: return@withContext
             val root = rootDir ?: return@withContext
 
@@ -2711,26 +2898,26 @@ class RoomNoteRepository(
                 fileSignatures.remove(id)
                 fileSignatures[restoredPath] = FileSignature(restoredFile.lastModified(), restoredFile.length())
                 noteDao.getNoteByPath(restoredPath)?.let { scheduleNoteLinkIndex(it) }
-                markWebDavRealtimeLocalDirty()
+                markSyncDirty()
                 return@withContext
             }
 
-            val archiveSource = findArchiveNoteDocument(root, fileName)
-                ?: findFolder(root, folder)?.findFile("Archived")?.findFile(fileName)
+            val archiveSource = findFolder(root, folder)?.findFile("Archived")?.findFile(fileName)
+                ?: findArchiveNoteDocument(root, fileName)
             val targetFolder = getOrCreateFolder(root, folder) ?: return@withContext
             if (archiveSource == null || !moveMarkdownDocument(archiveSource, targetFolder, fileName, "restoreNote")) {
                 return@withContext
             }
 
             noteDao.restoreNote(id)
-            markWebDavRealtimeLocalDirty()
-        }
+            markSyncDirty()
+        } }
 
     override suspend fun togglePinStatus(
         noteIds: List<String>,
         isPinned: Boolean,
     ) = withContext(Dispatchers.IO) {
-        val entities = noteDao.getNoteShellsByPaths(noteIds).filter { it.isPinned != isPinned }
+        val entities = noteDao.getNoteShellsByPaths(noteIds).filter { canRead(it.filePath) && it.isPinned != isPinned }
         entities.forEach { entity ->
             prefsManager.setNotePinned(entity.filePath, isPinned)
         }
@@ -2741,7 +2928,7 @@ class RoomNoteRepository(
         noteIds: List<String>,
         isFavorite: Boolean,
     ) = withContext(Dispatchers.IO) {
-        val entities = noteDao.getNoteShellsByPaths(noteIds).filter { it.isFavorite != isFavorite && !it.isTrashed }
+        val entities = noteDao.getNoteShellsByPaths(noteIds).filter { canRead(it.filePath) && it.isFavorite != isFavorite && !it.isTrashed }
         entities.forEach { entity ->
             prefsManager.setNoteFavorite(entity.filePath, isFavorite)
         }
@@ -2761,8 +2948,27 @@ class RoomNoteRepository(
         allowNameConflict: Boolean = true,
         createTargetFolder: Boolean = true,
         rewriteRelativeImages: Boolean = true,
+    ): List<MovedNotePath> = fileTreeMutationMutex.withLock {
+        moveNotesLocked(notes, targetFolder, allowNameConflict, createTargetFolder, rewriteRelativeImages)
+    }
+
+    private suspend fun moveNotesLocked(
+        notes: List<Note>,
+        targetFolder: String,
+        allowNameConflict: Boolean,
+        createTargetFolder: Boolean,
+        rewriteRelativeImages: Boolean,
     ): List<MovedNotePath> = withContext(Dispatchers.IO) {
         val root = rootDir ?: return@withContext emptyList()
+        if (!canRead(targetFolder) || notes.any { !canRead(it.id) }) return@withContext emptyList()
+        if (FolderLock.contains(targetFolder) && notes.any { it.id == TaskMarkdownStore.managedNotePath(prefsManager) }) {
+            return@withContext emptyList()
+        }
+        val encrypting = FolderLock.encrypted(targetFolder) && notes.any { !it.file.name.isJenc() }
+        if (encrypting && (markor.saved.isEmpty() || !recordExternalBackup.refreshFromExternalIfChanged(requireAll = true))) {
+            protectionError.value = "无法加密并移动笔记，请检查加密密码、历史和备注。"
+            return@withContext emptyList()
+        }
         val movedPaths = mutableListOf<MovedNotePath>()
 
         notes.forEach {
@@ -2803,7 +3009,8 @@ class RoomNoteRepository(
                         return@forEach
                     }
 
-                    val rawContent = readText(sourceFile)
+                    val rawContent = readTextOrNull(sourceFile, bypassCache = true) ?: return@forEach
+                    if (rawContent.isEmpty() && !fileName.isJenc() && sourceFile.length() > 0L) return@forEach
                     // RELATIVE 图片路径模式下，移动笔记时同步更新笔记内图片相对引用
                     val content =
                         if (rewriteRelativeImages && prefsManager.getImagePathMode() == PrefsManager.ImagePathMode.RELATIVE) {
@@ -2813,27 +3020,42 @@ class RoomNoteRepository(
                         }
 
                     // 文件名冲突处理：如果目标位置已有同名文件（且不是源文件本身），加 (1) (2) ... 后缀
-                    var resolvedFileName = fileName
+                    val targetName = FolderLock.targetName(targetFolder, fileName)
+                    var resolvedFileName = targetName
                     var counter = 1
                     val maxRetries = 100
-                    if (!allowNameConflict && targetFolderDoc.findFile(fileName) != null) return@forEach
+                    if (!allowNameConflict && targetFolderDoc.findFile(targetName) != null) return@forEach
                     while (allowNameConflict && targetFolderDoc.findFile(resolvedFileName) != null && counter <= maxRetries) {
-                        val dotIndex = fileName.lastIndexOf('.')
+                        val dotIndex = fileName.removeSuffix(".jenc").lastIndexOf('.')
                         val baseName = if (dotIndex > 0) fileName.substring(0, dotIndex) else fileName
-                        val ext = if (dotIndex > 0) fileName.substring(dotIndex) else ""
+                        val ext = if (dotIndex > 0) targetName.substring(dotIndex) else ""
                         resolvedFileName = "$baseName ($counter)$ext"
                         counter++
                     }
 
-                    val newFile = targetFolderDoc.createFile("text/markdown", resolvedFileName)
+                    if (counter > maxRetries && targetFolderDoc.findFile(resolvedFileName) != null) return@forEach
+                    val oldPath = joinPath(sourceFolder, fileName)
+                    val newPath = joinPath(targetFolder, resolvedFileName)
+                    val entity = getFullNoteEntityByPathForAudit(oldPath, "move-note-copy-cached-content") ?: return@forEach
+                    val movedRecordId = NoteFormatUtils.extractKardLeafId(content)
+                        ?: entity.recordId.takeUnless { id -> id == oldPath || id.isBlank() } ?: newPath
+                    val newFile = targetFolderDoc.createFile(resolvedFileName.noteMime(), resolvedFileName)
                     if (newFile == null) {
                         KardLeafLog.e("RoomNoteRepository", "Failed to create moved note: $resolvedFileName")
                         return@forEach
                     }
                     try {
-                        context.contentResolver.openOutputStream(newFile.uri)?.use { os ->
-                            OutputStreamWriter(os).use { it.write(content) }
-                        } ?: throw IOException("openOutputStream returned null")
+                        check(newFile.name == resolvedFileName) { "存储位置修改了目标名称" }
+                        val password = when {
+                            fileName.isJenc() -> textCache.password(sourceFile)
+                            targetName.isJenc() -> markor.default
+                            else -> null
+                        }
+                        writeNoteText(newFile, resolvedFileName, content, password)
+                        check(readTextOrNull(newFile, bypassCache = true) == content) { "移动目标内容校验失败" }
+                        if (targetName != fileName) {
+                            encryptMovedRecords(oldPath, newPath, movedRecordId, checkNotNull(password))
+                        }
                     } catch (e: Exception) {
                         KardLeafLog.e("RoomNoteRepository", "Failed to write moved note: $resolvedFileName", e)
                         newFile.delete()
@@ -2845,37 +3067,28 @@ class RoomNoteRepository(
                         return@forEach
                     }
 
-                    val oldPath = joinPath(sourceFolder, fileName)
-                    val newPath = joinPath(targetFolder, resolvedFileName)
-                    val entity = getFullNoteEntityByPathForAudit(oldPath, "move-note-copy-cached-content")
-                    if (entity != null) {
-                        val movedRecordId =
-                            NoteFormatUtils.extractKardLeafId(NoteFormatUtils.parseFrontMatter(content))
-                                ?: entity.recordId.takeIf { recordId -> recordId.isNotBlank() && recordId != oldPath }
-                                ?: newPath
-                        noteDao.deleteNoteByPath(oldPath)
-                        val movedEntity = entity.copy(filePath = newPath, recordId = movedRecordId, folder = targetFolder, fileName = resolvedFileName)
-                        noteLinkDao.deleteBySource(oldPath, entity.recordId)
-                        noteLinkDao.markTargetUnresolved(oldPath, entity.recordId)
-                        noteDao.insertNote(movedEntity)
-                        scheduleNoteLinkIndex(movedEntity)
-                        movedPaths += MovedNotePath(oldPath = oldPath, newPath = newPath)
-                        if (isPinned) {
-                            prefsManager.replacePinnedNotePath(oldPath, newPath)
-                        }
-                        if (entity.isFavorite) {
-                            prefsManager.replaceFavoriteNotePath(oldPath, newPath)
-                        }
-                        if (movedRecordId == newPath) {
-                            val movedHistory = noteHistoryDao.replaceNoteId(oldPath, newPath)
-                            val movedRemarks = noteRemarkDao.replaceNoteId(oldPath, newPath)
-                            syncRecordStoreAfterKeyChange(movedHistory, movedRemarks, oldPath, newPath)
-                        } else {
-                            val movedHistory = noteHistoryDao.replaceNoteId(oldPath, movedRecordId)
-                            val movedRemarks = noteRemarkDao.replaceNoteId(oldPath, movedRecordId)
-                            syncNoteRecordsWithResolvedId(newPath, movedRecordId)
-                            syncRecordStoreAfterKeyChange(movedHistory, movedRemarks, oldPath, movedRecordId)
-                        }
+                    noteDao.deleteNoteByPath(oldPath)
+                    val movedEntity = entity.copy(filePath = newPath, recordId = movedRecordId, folder = targetFolder, fileName = resolvedFileName)
+                    noteLinkDao.deleteBySource(oldPath, entity.recordId)
+                    noteLinkDao.markTargetUnresolved(oldPath, entity.recordId)
+                    noteDao.insertNote(movedEntity)
+                    scheduleNoteLinkIndex(movedEntity)
+                    movedPaths += MovedNotePath(oldPath = oldPath, newPath = newPath)
+                    if (isPinned) {
+                        prefsManager.replacePinnedNotePath(oldPath, newPath)
+                    }
+                    if (entity.isFavorite) {
+                        prefsManager.replaceFavoriteNotePath(oldPath, newPath)
+                    }
+                    if (movedRecordId == newPath) {
+                        val movedHistory = noteHistoryDao.replaceNoteId(oldPath, newPath)
+                        val movedRemarks = noteRemarkDao.replaceNoteId(oldPath, newPath)
+                        syncRecordStoreAfterKeyChange(movedHistory, movedRemarks, oldPath, newPath)
+                    } else {
+                        val movedHistory = noteHistoryDao.replaceNoteId(oldPath, movedRecordId)
+                        val movedRemarks = noteRemarkDao.replaceNoteId(oldPath, movedRecordId)
+                        syncNoteRecordsWithResolvedId(newPath, movedRecordId)
+                        syncRecordStoreAfterKeyChange(movedHistory, movedRemarks, oldPath, movedRecordId)
                     }
                 } catch (e: Exception) {
                     KardLeafLog.e("RoomNoteRepository", "Failed to move note: $fileName", e)
@@ -2883,9 +3096,349 @@ class RoomNoteRepository(
             }
         }
         if (movedPaths.isNotEmpty()) {
-            markWebDavRealtimeLocalDirty()
+            markSyncDirty()
+        }
+        if (encrypting && movedPaths.size < notes.count { it.folder != targetFolder }) {
+            protectionError.value = "部分笔记加密或移动失败，请检查文件、密码和存储权限。"
         }
         movedPaths
+    }
+
+    private class RecordIds(val histories: Set<String>, val remarks: Set<String>) {
+        operator fun contains(key: String) = key in histories || key in remarks
+    }
+
+    private suspend fun existingRecordIds(keys: Set<String>): RecordIds {
+        val histories = mutableSetOf<String>()
+        val remarks = mutableSetOf<String>()
+        for (batch in keys.chunked(500)) {
+            histories.addAll(noteHistoryDao.getHistoryNoteIds(batch))
+            remarks.addAll(noteRemarkDao.getRemarkNoteIds(batch))
+        }
+        return RecordIds(histories, remarks)
+    }
+
+    private suspend fun encryptMovedRecords(
+        oldPath: String, newPath: String, key: String, password: String,
+    ) {
+        val records = existingRecordIds(setOf(oldPath, newPath, key))
+        check(newPath !in records) { "目标记录已存在" }
+        val history = markorRecordSource(records.histories, oldPath, key)
+        val remark = markorRecordSource(records.remarks, oldPath, key)
+        // Keep the old key until the move succeeds. The regular move then publishes the new key.
+        for (id in setOfNotNull(history, remark)) {
+            recordExternalBackup.convertRecords(id, history?.takeIf { it == id }, remark?.takeIf { it == id }, password)
+        }
+    }
+
+    private val pendingConversions = context.getSharedPreferences("markor_pending", Context.MODE_PRIVATE)
+    private fun conversionKey(path: String) = "$rootTreeUri\n$path"
+
+    internal val hasMarkorPassword get() = markor.configured
+
+    internal val markorPasswords get() = markor.saved
+
+    internal suspend fun setMarkorPasswords(passwords: List<String>, refreshIndex: Boolean = true) = withContext(Dispatchers.IO) {
+        fileTreeMutationMutex.withLock {
+            check(rootDir != null && !pendingSyncRefresh()) { "请等待笔记库准备完成" }
+            setMarkorPasswordsLocked(passwords, refreshIndex)
+        }
+    }
+
+    private suspend fun setMarkorPasswordsLocked(passwords: List<String>, refreshIndex: Boolean) {
+        val previous = markor.saved
+        markor.replace(passwords)
+        if (previous.any { it !in passwords }) clearTextCache()
+        if (passwords != previous) recordExternalBackup.forgetRemovedPasswords()
+        if (refreshIndex && passwords.any { it !in previous }) {
+            val root = markor.root
+            // Wait for any folder conversion in this mutation to finish before scanning.
+            indexingScope.launch {
+                fileTreeMutationMutex.withLock {
+                    if (markor.root == root && prefsManager.getRootUri() == root) {
+                        refreshNotesLocked(false, reloadMarkor = true)
+                    }
+                }
+            }
+        }
+    }
+
+    internal suspend fun unlockMarkor(path: String, password: String, remember: Boolean) = withContext(Dispatchers.IO) {
+        fileTreeMutationMutex.withLock {
+            check(canRead(path) && !pendingSyncRefresh()) { "笔记库暂不可用" }
+            val note = checkNotNull(noteDao.getNoteShellByPath(path)) { "找不到加密笔记" }
+            val file = checkNotNull(findNoteDocumentDirectFirst(note, "markor-password")) { "找不到加密文件" }
+            val bytes = checkNotNull(context.contentResolver.openInputStream(file.uri)?.use { it.readBytes() })
+            val text = MarkorCipher.open(bytes, listOf(password)).bytes.decodeToString(throwOnInvalidSequence = true)
+            if (remember) markor.replace((markor.saved + password).distinct()) else markor.useTemporarily(password)
+            textCache.update(file, text, password)
+            upsertNoteFromDocument(path, file, note, bypassCache = false)
+            recordExternalBackup.loadFromExternalStore()
+            Unit
+        }
+    }
+
+    // Only folders discovered while scanning are queued. Never scan the vault on unlock.
+    internal val automaticEncryption = MutableStateFlow<Set<String>>(emptySet())
+
+    private fun queueEncryption(folders: Set<String>) {
+        if (folders.isEmpty()) return
+        val interrupted = prefsManager.markorBatch(markor.root)?.let { FolderLock.encryptionRoot(it.folder) }
+        automaticEncryption.update { pending -> pending + folders.filterNot { it == interrupted } }
+    }
+
+    internal suspend fun convertMarkor(
+        path: String,
+        folder: Boolean,
+        encrypt: Boolean,
+        entered: String,
+        remember: Boolean,
+        resume: MarkorBatch?,
+        progress: (Int, Int) -> Unit,
+    ): MarkorConversionResult = withContext(Dispatchers.IO) {
+        fileTreeMutationMutex.withLock {
+            if (resume == null) checkConversionReady()
+            if (folder) {
+                check(FolderLock.encrypted(path) && (encrypt || resume != null)) { "请通过隐私仓库解除分类保护" }
+            } else {
+                check(canRead(path) && (encrypt || FolderLock.independentlyEncrypted(path))) { "此分类不允许单篇解密" }
+            }
+            if (resume != null) check(prefsManager.markorBatch(markor.root) == resume) { "转换任务已改变，请刷新笔记库" }
+            convertMarkorLocked(path, folder, encrypt, entered, remember, resume, progress)
+        }
+    }
+
+    private suspend fun convertMarkorLocked(
+        path: String,
+        folder: Boolean,
+        encrypt: Boolean,
+        entered: String = "",
+        remember: Boolean = false,
+        resume: MarkorBatch? = null,
+        progress: (Int, Int) -> Unit,
+    ): MarkorConversionResult {
+        val vault = markor.root
+        check(vault == prefsManager.getRootUri() && (resume == null ||
+            (resume.root == vault && resume.folder == path && resume.encrypt == encrypt && folder))) { "笔记库或转换范围已改变" }
+        val trial = entered.takeIf { !encrypt && it.isNotEmpty() && !markor.accepts(it) }
+        check(markor.configured || trial != null) { "请先设置 Markor 文件密码" }
+        check(!_isIndexing.value && !pendingSyncRefresh()) { "笔记库正在刷新，请稍后重试" }
+        val root = checkNotNull(rootDir)
+        val tree = checkNotNull(rootTreeUri)
+        val task = TaskMarkdownStore.managedNotePath(prefsManager)
+        val removing = folder && !encrypt
+        if (removing) {
+            check(FolderLock.isRoot(path) && FolderLock.encrypted(path))
+            automaticEncryption.update { it - path }
+        }
+        val metadata = if (folder) noteDao.getNoteShellsInFolderTree(path) else {
+            val counterpart = if (encrypt) "$path.jenc" else path.removeSuffix(".jenc")
+            noteDao.getNoteShellsByPaths(listOf(path, counterpart))
+        }
+        val existingPaths = metadata.associateBy { it.filePath }
+        val candidates = metadata.filter {
+            val match = when {
+                resume != null -> resume.includes(it.filePath)
+                folder -> it.filePath.startsWith("$path/")
+                else -> it.filePath == path && !it.isArchived && !it.isTrashed
+            }
+            match && it.filePath != task && it.fileName.isJenc() != encrypt
+        }
+        suspend fun finishConversion(success: Boolean) {
+            if (removing && success) {
+                try {
+                    check(noteDao.getNoteShellsInFolderTree(path).none { it.fileName.isJenc() }) {
+                        "分类中仍有未解密的笔记，已保留保护。请重新确认解密范围。"
+                    }
+                    applyProtectionRename(path, protectionDestination(path, FolderProtection.Encrypted))
+                } finally {
+                    currentCoroutineContext().ensureActive()
+                    prefsManager.clearMarkorBatch(vault)
+                }
+            } else if (folder) prefsManager.clearMarkorBatch(vault)
+        }
+        if (candidates.isEmpty()) {
+            finishConversion(true)
+            return MarkorConversionResult("没有需要转换的笔记")
+        }
+        if (trial != null) markor.useTemporarily(trial)
+        if (!recordExternalBackup.refreshFromExternalIfChanged(requireAll = true)) {
+            if (trial != null) markor.discardTemporary(trial)
+            error("历史或备注读取失败，请在安全设置中补齐密码并检查文件后重试")
+        }
+        fun targetName(note: NoteEntity) = if (encrypt) note.fileName + ".jenc" else note.fileName.removeSuffix(".jenc")
+        val records = existingRecordIds(buildSet {
+            for (note in candidates) {
+                add(note.filePath)
+                add(joinPath(note.folder, targetName(note)))
+                add(note.recordId)
+            }
+        })
+        val pinned = prefsManager.getPinnedNotePaths()
+        val favorites = prefsManager.getFavoriteNotePaths()
+        var done = 0
+        var failed = 0
+        var firstError = ""
+        val batch = resume ?: if (folder) {
+            MarkorBatch(vault, path, encrypt, candidates.mapTo(hashSetOf()) { it.filePath })
+                .also(prefsManager::saveMarkorBatch)
+        } else null
+        fun reportProgress() {
+            val attempted = done + failed
+            progress(batch?.processed(candidates.size, attempted) ?: attempted, batch?.sources?.size ?: candidates.size)
+        }
+        reportProgress()
+        // Keep SAF calls outside Room transactions and coalesce invalidations.
+        val updates = mutableListOf<suspend () -> Unit>()
+        val completed = mutableListOf<String>()
+        val affectedTargets = mutableSetOf<String>()
+        suspend fun publishBatch() {
+            if (updates.isEmpty()) return
+            database.withTransaction { updates.forEach { it() } }
+            val editor = pendingConversions.edit()
+            completed.forEach { editor.remove(it) }
+            editor.apply()
+            completed.clear()
+            updates.clear()
+        }
+        try {
+            for ((group, notes) in candidates.groupBy { Triple(it.folder, it.isTrashed, it.isArchived) }) {
+                val (parentPath, trashed, archived) = group
+                val (parent, children) = try {
+                    val base = if (trashed) checkNotNull(getTrashRoot(root, create = false)) else root
+                    val directory = if (archived && !trashed) joinPath(parentPath, "Archived") else parentPath
+                    val dir = checkNotNull(findFolder(base, directory)) { "找不到分类目录" }
+                    dir to querySafChildren(tree, DocumentsContract.getDocumentId(dir.uri), failOnError = true)
+                        .associateBy { it.name }
+                } catch (e: Exception) {
+                    if (e is CancellationException || !folder) throw e
+                    failed += notes.size
+                    firstError = "分类目录和存储权限"
+                    reportProgress()
+                    continue
+                }
+                for (note in notes) {
+                    currentCoroutineContext().ensureActive()
+                    val old = note.filePath
+                    val name = targetName(note)
+                    val dest = joinPath(parentPath, name)
+                    val marker = conversionKey(old)
+                    val pending = pendingConversions.getString(marker, null)
+                    val existing = children[name]
+                    try {
+                        val indexed = existingPaths[dest]
+                        check(dest != task && (indexed == null || (existing != null && indexed.isArchived == archived && indexed.isTrashed == trashed))) { "目标已占用" }
+                        check(existing != null || dest !in records) { "目标记录已存在" }
+                        check(existing == null || pending != null) { "无法确认同名文件来源，已保留双方" }
+                        val source = checkNotNull(children[note.fileName]) { "源文件不存在，请刷新笔记库" }
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, source.documentId)
+                        val resolver = context.contentResolver
+                        val input = checkNotNull(resolver.openInputStream(uri)?.use { it.readBytes() })
+                        check(input.size.toLong() == source.size && !source.isDirectory) { "源文件大小发生变化" }
+                        val target: DocumentFile
+                        val password: String?
+                        val output: ByteArray
+                        if (existing != null) {
+                            val targetUri = DocumentsContract.buildDocumentUriUsingTree(tree, existing.documentId)
+                            check(targetUri != uri && !existing.isDirectory) { "目标文件冲突" }
+                            target = checkNotNull(DocumentFile.fromSingleUri(context, targetUri))
+                            output = checkNotNull(resolver.openInputStream(targetUri)?.use { it.readBytes() })
+                            check(output.size.toLong() == existing.size) { "目标文件不完整，已保留双方" }
+                            val matched = resumeMarkorPair(pending, if (encrypt) output else input,
+                                if (encrypt) input else output, markor::open)
+                            password = if (encrypt) matched else null
+                        } else {
+                            // Interrupted writes stay outside the note index until verified.
+                            if (pending != null) children[".kl-$pending.tmp"]?.let { temp ->
+                                check(!temp.isDirectory && DocumentsContract.deleteDocument(resolver,
+                                    DocumentsContract.buildDocumentUriUsingTree(tree, temp.documentId))) { "无法清理转换临时文件" }
+                            }
+                            password = if (encrypt) markor.default else null
+                            output = if (password != null) markor.encrypt(input, password) else markor.decrypt(input)
+                            val fingerprint = conversionFingerprint(if (encrypt) output else input)
+                            check(pendingConversions.edit().putString(marker, fingerprint).commit()) { "无法记录转换进度" }
+                            val tempName = ".kl-$fingerprint.tmp"
+                            val temp = checkNotNull(parent.createFile("application/octet-stream", tempName)) { "无法创建临时文件" }
+                            check(temp.uri != uri && temp.name == tempName) { "临时文件冲突" }
+                            checkNotNull(resolver.openOutputStream(temp.uri, "wt")).use { it.write(output) }
+                            check(resolver.openInputStream(temp.uri)?.use { it.readBytes() }?.contentEquals(output) == true) {
+                                "目标写入不完整"
+                            }
+                            check(temp.renameTo(name) && temp.name == name) { "无法发布目标文件" }
+                            target = temp
+                        }
+                        val plain = if (encrypt) input else output
+                        val id = if (note.recordId == old || source.lastModified != note.lastModifiedMs) {
+                            NoteFormatUtils.extractKardLeafId(plain.decodeToString()) ?: old
+                        } else note.recordId
+                        val key = if (id == old) dest else id
+                        // The file may contain a stable ID that has not reached Room yet.
+                        val sources = if (key == dest || key == note.recordId) records else existingRecordIds(setOf(old, key))
+                        val historyId = markorRecordSource(sources.histories, old, key)
+                        val remarkId = markorRecordSource(sources.remarks, old, key)
+                        val hasRecords = historyId != null || remarkId != null
+                        if (hasRecords) {
+                            recordExternalBackup.convertRecords(key, historyId, remarkId, password)
+                        }
+                        if (source.lastModified > 0) {
+                            check(DocumentFile.fromSingleUri(context, uri)?.lastModified() == source.lastModified) {
+                                "源文件已被外部修改，已保留双方"
+                            }
+                        }
+                        val modified = target.lastModified()
+                        if (existing != null) check(modified == existing.lastModified) { "目标已变化，已保留双方" }
+                        check(DocumentsContract.deleteDocument(resolver, uri)) { "无法删除源文件，请重试" }
+                        completed.add(marker)
+                        updates.add {
+                            if (dest in existingPaths) {
+                                noteLinkDao.deleteBySource(dest, dest)
+                                noteDao.deleteNoteByPath(dest)
+                            }
+                            val title = name.noteBaseName()
+                            check(noteDao.renameNotePath(old, dest, name, title, modified) == 1)
+                            if (id != note.recordId) noteDao.updateRecordId(dest, key)
+                            noteLinkDao.renameSourcePath(old, dest)
+                            noteLinkDao.markTargetUnresolved(old, id)
+                            if (historyId == old) noteHistoryDao.replaceNoteId(old, key)
+                            if (remarkId == old) noteRemarkDao.replaceNoteId(old, key)
+                            affectedTargets.addAll(note.renamedWikilinkTargets(dest, name, title))
+                            indexed?.let { affectedTargets.add(it.title) }
+                        }
+                        if (updates.size >= 40 || hasRecords) publishBatch()
+                        val signature = fileSignatures.remove(old)
+                        fileSignatures[dest] = if (source.lastModified == note.lastModifiedMs &&
+                            (signature == null || signature.length == source.size)
+                        ) FileSignature(modified, output.size.toLong()) else FileSignature(-1L, -1L)
+                        if (old in pinned) prefsManager.replacePinnedNotePath(old, dest)
+                        if (old in favorites) prefsManager.replaceFavoriteNotePath(old, dest)
+                        done++
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        if (!folder && !encrypt && e is MarkorPasswordRequired) throw e
+                        failed++
+                        if (firstError.isEmpty()) firstError = if (folder) {
+                            if (e is MarkorPasswordRequired) "文件加密密码或密文完整性" else "同名冲突、密码或读写权限"
+                        } else e.message ?: "密码或读写错误"
+                    }
+                    reportProgress()
+                    if (trial != null && done == 1 && remember && trial !in markor.saved) {
+                        markor.replace(markor.saved + trial)
+                    }
+                }
+            }
+        } finally {
+            if (trial != null && done == 0) markor.discardTemporary(trial)
+            publishBatch()
+            lastLocalWriteElapsedMs = SystemClock.elapsedRealtime()
+            clearTextCache()
+            markSyncDirty()
+            if (!folder) check(refreshNotesLocked(false).success) { "转换后的目录刷新失败，请重新刷新笔记库" }
+            reconcileWikilinkTargets(affectedTargets)
+        }
+        finishConversion(failed == 0)
+        return if (failed == 0) MarkorConversionResult("已转换 $done 篇")
+        else MarkorConversionResult("已转换 $done 篇，$failed 篇未完成。请检查 $firstError" +
+            if (folder) "。分类仍受保护，请处理后重试。" else "", success = false)
     }
 
     override suspend fun refreshNotes(): RefreshResult =
@@ -2894,33 +3447,70 @@ class RoomNoteRepository(
     suspend fun refreshNotesFromExternalChange(): RefreshResult =
         refreshNotesInternal(forceReloadIfMetadataUnchanged = true)
 
-    internal suspend fun withS3FileAccess(applying: Boolean, block: suspend () -> Unit) =
-        com.kangle.kardleaf.data.task.TaskMarkdownStore.withS3FileAccess {
+    // Wait for the index outside the file lock so a foreground save can run between reads.
+    internal suspend fun refreshNotesForUser(): RefreshResult = refreshAndAwaitIndex(null)
+
+    private suspend fun refreshAndAwaitIndex(syncedNames: Set<String>?): RefreshResult = coroutineScope {
+        fileTreeMutationMutex.withLock { refreshNotesLocked(false, syncedNames, indexOwner = this@coroutineScope) }
+    }
+
+    // A registered subfolder can be backed by a persisted grant on its parent.
+    // Resolve the exact document without rebinding the open library or loading its Room cache.
+    internal fun registeredSyncRoot(root: String): DocumentFile {
+        val uri = Uri.parse(root)
+        val target = resolveRootDocument(uri)?.documentFile
+        check(target != null && target.uri.authority == uri.authority &&
+            resolveRootDocumentId(target.uri) == resolveRootDocumentId(uri) &&
+            target.isDirectory && target.canRead() && target.canWrite()) { "请检查笔记库目录和读写授权" }
+        return target
+    }
+
+    internal fun syncRoot(root: String): DocumentFile {
+        val requested = Uri.parse(root)
+        val opened = checkNotNull(rootDir) { "笔记库尚未准备完成" }
+        check(root == prefsManager.getRootUri() && requested.authority == opened.uri.authority &&
+            resolveRootDocumentId(requested) == currentRootDocumentId()) { "笔记库已切换，请重新预览" }
+        return opened
+    }
+
+    internal suspend fun withSyncFileAccess(applying: Boolean, block: suspend () -> Unit) =
+        com.kangle.kardleaf.data.task.TaskMarkdownStore.withSyncFileAccess {
             fileTreeMutationMutex.withLock {
-                recordExternalBackup.withS3FileAccess(applying) {
-                    privacyStore.withS3FileAccess(applying, block)
+                recordExternalBackup.withSyncFileAccess(applying) {
+                    block()
                 }
             }
         }
 
-    internal suspend fun refreshAfterS3(): RefreshResult {
+    internal suspend fun refreshAfterSync(writtenNames: Set<String>): RefreshResult {
         clearTextCache()
         invalidateThumbnailCaches()
-        check(recordExternalBackup.refreshAfterS3()) { "S3 文件已保存，历史或备注缓存待修复；原缓存已保留" }
-        val result = refreshNotesInternal(forceReloadIfMetadataUnchanged = true, fromS3 = true)
-        if (result.success) {
-            isIndexing.first { !it }
-            val tasks = com.kangle.kardleaf.data.task.TaskMarkdownStore.create(context)?.synchronize()
-            check(tasks == null || tasks.success) { "S3 文件已保存，任务缓存需要在任务页处理" }
-        }
+        val recordsReady = fileTreeMutationMutex.withLock { recordExternalBackup.loadFromExternalStore(fromSync = true) }
+        val result = refreshAndAwaitIndex(writtenNames)
+        check(recordsReady) { "同步文件已保存，历史或备注缓存待修复；原缓存已保留" }
         return result
     }
 
-    private fun preserveExternalRecordsForS3(): Boolean =
-        prefsManager.getRootUri()?.let { prefsManager.s3Preferences.load(it).endpoint.isNotBlank() } == true
+    internal suspend fun refreshTasksAfterSync() {
+        val tasks = TaskMarkdownStore(context, this).synchronizeAfterSync()
+        check(tasks.success) { "同步文件已保存，任务缓存需要在任务页处理" }
+    }
 
-    private fun pendingS3Refresh(): Boolean = prefsManager.getRootUri()?.let {
-        com.kangle.kardleaf.data.sync.S3SyncGate.activeRoot == it || prefsManager.s3Preferences.needsRefresh(it)
+    internal suspend fun readTaskNoteAfterSync(path: String): Note? = fileTreeMutationMutex.withLock {
+        // Only a missing row after the completed scan means the managed file is absent.
+        val entity = noteDao.getNoteShellByPath(path) ?: return@withLock null
+        check(canRead(path) && !entity.isTrashed && !entity.isArchived) { "任务清单不可用" }
+        val file = findNoteDocumentDirectFirst(entity, traceReason = "syncTask")
+            ?: findDocumentByPath(path, traceReason = "syncTask.fallbackPath")
+            ?: throw IOException("任务清单读取失败")
+        readNoteFromFileForEditor(entity, file)?.entity?.toNote() ?: throw IOException("任务清单读取失败")
+    }
+
+    private fun preserveExternalRecordsForSync(): Boolean =
+        prefsManager.getRootUri()?.let { prefsManager.syncPreferences.configured(it) } == true
+
+    internal fun pendingSyncRefresh(): Boolean = prefsManager.getRootUri()?.let {
+        SyncGate.activeRoot == it || prefsManager.syncPreferences.needsRefresh(it)
     } == true
 
     suspend fun refreshSingleNoteByUri(
@@ -2955,10 +3545,11 @@ class RoomNoteRepository(
         path: String,
         preferredFile: DocumentFile?,
         bypassCache: Boolean,
-    ): Note? {
-        if (pendingS3Refresh()) return null
+    ): Note? = fileTreeMutationMutex.withLock {
+        if (pendingSyncRefresh()) return@withLock null
+        if (FolderLock.isPrivateSubfolder(FolderLock.parent(path))) return@withLock null
         if (path.isBlank() || !isMarkdownTextFile(path.substringAfterLast("/"))) {
-            return null
+            return@withLock null
         }
 
         val existing = noteDao.getNoteShellByPath(path)
@@ -2971,23 +3562,26 @@ class RoomNoteRepository(
             if (existing != null) {
                 noteLinkDao.deleteBySource(path, existing.recordId)
                 noteLinkDao.markTargetUnresolved(path, existing.recordId)
-                if (!preserveExternalRecordsForS3()) deleteNoteRecordsForPath(path, existing.recordId)
+                val pending = pendingConversions.contains(conversionKey(path))
+                if (!pending && !preserveExternalRecordsForSync()) deleteNoteRecordsForPath(path, existing.recordId)
                 noteDao.deleteNoteByPath(path)
+                if (pending) pendingConversions.edit().remove(conversionKey(path)).apply()
                 reconcileAllWikilinkResolutions()
                 fileSignatures.remove(path)
                 prefsManager.setNotePinned(path, false)
                 prefsManager.setNoteFavorite(path, false)
             }
-            return null
+            return@withLock null
         }
 
-        val entity = upsertNoteFromDocument(
-            path = path,
-            file = file,
-            existing = existing,
-            bypassCache = bypassCache,
-        )
-        return entity.toNote()
+        val entity = try {
+            upsertNoteFromDocument(path, file, existing, bypassCache)
+        } catch (error: IOException) {
+            if (!path.isJenc()) throw error
+            return@withLock null
+        }
+        if (!path.isJenc()) FolderLock.encryptionRoot(entity.folder)?.let { queueEncryption(setOf(it)) }
+        return@withLock entity.toNote().takeIf { canRead(path) }
     }
 
     private suspend fun upsertNoteFromDocument(
@@ -2996,7 +3590,7 @@ class RoomNoteRepository(
         existing: NoteEntity?,
         bypassCache: Boolean,
     ): NoteEntity {
-        val rawContent = readText(file, bypassCache = bypassCache)
+        val rawContent = readTextOrNull(file, bypassCache) ?: throw IOException("无法读取笔记")
         val frontMatter = NoteFormatUtils.parseFrontMatter(rawContent)
         val parsedYamlTags = NoteFormatUtils.extractTags(frontMatter)
         val parsedRecordId = NoteFormatUtils.extractKardLeafId(frontMatter) ?: path
@@ -3014,7 +3608,7 @@ class RoomNoteRepository(
                 recordId = parsedRecordId,
                 fileName = fileName,
                 folder = folderName,
-                title = fileName.substringBeforeLast("."),
+                title = fileName.noteBaseName(),
                 contentPreview = frontMatter.cleanContent.take(200),
                 content = frontMatter.cleanContent,
                 lastModifiedMs = lastModified,
@@ -3038,9 +3632,19 @@ class RoomNoteRepository(
         return entity
     }
 
-    private suspend fun refreshNotesInternal(forceReloadIfMetadataUnchanged: Boolean, fromS3: Boolean = false): RefreshResult =
+    private suspend fun refreshNotesInternal(forceReloadIfMetadataUnchanged: Boolean): RefreshResult =
+        fileTreeMutationMutex.withLock { refreshNotesLocked(forceReloadIfMetadataUnchanged) }
+
+    private suspend fun refreshNotesLocked(
+        forceReloadIfMetadataUnchanged: Boolean,
+        syncedNames: Set<String>? = null,
+        reloadMarkor: Boolean = false,
+        indexOwner: CoroutineScope? = null,
+    ): RefreshResult =
         withContext(Dispatchers.IO) {
-            if (!fromS3 && pendingS3Refresh()) {
+            val fromSync = syncedNames != null
+            val manual = indexOwner != null && !fromSync
+            if (!fromSync && pendingSyncRefresh()) {
                 return@withContext RefreshResult(generation = refreshGeneration.get(), success = false)
             }
             val refreshStartMs = SystemClock.elapsedRealtime()
@@ -3048,17 +3652,6 @@ class RoomNoteRepository(
                 logStartupPerf("refreshNotesInternal skip root=null force=$forceReloadIfMetadataUnchanged")
                 return@withContext RefreshResult(generation = refreshGeneration.get(), success = false)
             }
-            if (fromS3) refreshMutex.lock()
-            if (!fromS3 && !refreshMutex.tryLock()) {
-                val activeGeneration = refreshGeneration.get()
-                pendingRefresh.set(true)
-                if (forceReloadIfMetadataUnchanged) {
-                    pendingRefreshForceReload.set(true)
-                }
-                logStartupPerf("refreshNotesInternal skip busy force=$forceReloadIfMetadataUnchanged")
-                return@withContext completedRefreshResult.first { result -> result.generation > activeGeneration }
-            }
-
             var indexingContinuesInBackground = false
             var refreshResult = RefreshResult(generation = refreshGeneration.get(), success = false)
             try {
@@ -3066,7 +3659,7 @@ class RoomNoteRepository(
                 refreshResult = RefreshResult(generation = generation, success = false)
                 _isIndexing.value = true
                 logStartupPerf("refreshNotesInternal start force=$forceReloadIfMetadataUnchanged thread=${Thread.currentThread().name}")
-                if (!fromS3 && !recordExternalBackup.refreshFromExternalIfChanged()) {
+                if (!fromSync && !recordExternalBackup.refreshFromExternalIfChanged()) {
                     KardLeafLog.w("RoomNoteRepository", "History/remarks refresh failed; keeping Room cache")
                 }
                 // 1. Get current DB state
@@ -3075,7 +3668,7 @@ class RoomNoteRepository(
                 val dbPaths = dbNotes.keys
                 val archivedNotesByFileName = dbNotes.values
                     .filter { it.isArchived && !it.isTrashed }
-                    .associateBy { it.fileName }
+                    .groupBy({ it.fileName }, { it.folder })
                 logStartupPerf(
                     "refreshNotesInternal db loaded count=${dbNotes.size} elapsed=${SystemClock.elapsedRealtime() - dbLoadStartMs}ms total=${SystemClock.elapsedRealtime() - refreshStartMs}ms",
                 )
@@ -3088,9 +3681,12 @@ class RoomNoteRepository(
                 try {
                     val usedFastScan = scanVaultMetaFast(root, fsFiles, fsFolders, archivedNotesByFileName)
                     if (!usedFastScan) {
-                        check(!fromS3) { "S3 刷新需要完整的目录扫描，已保留原缓存" }
+                        check(!fromSync) { "同步刷新需要完整的目录扫描，已保留原缓存" }
                         // Scan root notes and user folders recursively.
                         scanFolderMeta(root, "", isArchived = false, isTrashed = false, fsFiles, fsFolders)
+                        findFolder(root, FolderLock.PRIVATE_FOLDER)?.let {
+                            scanFolderMeta(it, FolderLock.PRIVATE_FOLDER, false, false, fsFiles, fsFolders)
+                        }
                         scanArchiveMeta(root, archivedNotesByFileName, fsFiles)
 
                         // Scan Trash root files and its label folders.
@@ -3118,7 +3714,13 @@ class RoomNoteRepository(
                                 }
                             trashChildren.filter { it.isDirectory }.forEach { folder ->
                                 folder.name?.let { name ->
-                                    scanFolderMeta(folder, name, isArchived = false, isTrashed = true, fsFiles, fsFolders)
+                                    if (name == TASK_STORE_FOLDER) {
+                                        folder.findFile("encrypted")?.takeIf { it.isDirectory }?.let {
+                                            scanFolderMeta(it, FolderLock.PRIVATE_FOLDER, false, true, fsFiles, fsFolders)
+                                        }
+                                    } else {
+                                        scanFolderMeta(folder, name, isArchived = false, isTrashed = true, fsFiles, fsFolders)
+                                    }
                                 }
                             }
                         }
@@ -3133,17 +3735,20 @@ class RoomNoteRepository(
                 }
 
                 val fsPaths = fsFiles.keys
+                val toEncrypt = mutableSetOf<String>()
 
                 // 3. Determine changes
                 val toDelete = dbPaths.filter { !fsPaths.contains(it) }
                 val metadataChangedPaths =
                     fsPaths.filter { path ->
                         val meta = fsFiles[path]!!
+                        if (!path.isJenc()) FolderLock.encryptionRoot(meta.folderName)?.let(toEncrypt::add)
                         val dbNote = dbNotes[path]
-                        val currentSignature = meta.signature()
+                        val currentSignature = meta.signature
                         val previousSignature = fileSignatures[path]
 
-                        dbNote == null ||
+                        dbNote == null || (reloadMarkor && path.isJenc()) || syncedNames?.contains(meta.fileName) == true ||
+                            dbNote.fileName != meta.fileName || dbNote.folder != meta.folderName ||
                             meta.lastModified != dbNote.lastModifiedMs ||
                             meta.isArchived != dbNote.isArchived ||
                             meta.isTrashed != dbNote.isTrashed ||
@@ -3154,7 +3759,8 @@ class RoomNoteRepository(
 
                 val isLocalWriteCooldown =
                     SystemClock.elapsedRealtime() - lastLocalWriteElapsedMs < LOCAL_WRITE_OBSERVER_COOLDOWN_MS
-                val shouldForceReloadAllContent =
+                // After a process restart only the pending flag survives, not the list of written files.
+                val shouldForceReloadAllContent = manual || (fromSync && SyncGate.activeRoot == null) ||
                     forceReloadIfMetadataUnchanged &&
                         !isLocalWriteCooldown &&
                         toDelete.isEmpty() &&
@@ -3164,7 +3770,7 @@ class RoomNoteRepository(
                 val wikilinksNeedRebuild = !wikilinkPrefs.getBoolean(WIKILINK_REBUILD_V17_KEY, false)
 
                 val toProcess =
-                    if (fromS3 || shouldForceReloadAllContent || wikilinksNeedRebuild) {
+                    if (shouldForceReloadAllContent || wikilinksNeedRebuild) {
                         fsPaths.toList()
                     } else {
                         metadataChangedPaths
@@ -3181,55 +3787,50 @@ class RoomNoteRepository(
 
                 // 4. First phase: write metadata-only entities immediately.
                 val newMetadataEntities = mutableListOf<NoteEntity>()
-                val existingMetadataEntities = mutableListOf<NoteEntity>()
-                toProcess.forEach { path ->
+                // Keep the old timestamp with its preview until the file has been read successfully.
+                metadataChangedPaths.forEach { path ->
                     val meta = fsFiles[path] ?: return@forEach
                     val existing = dbNotes[path]
-                    val entity = buildMetadataOnlyEntity(meta, existing)
                     if (existing == null) {
-                        newMetadataEntities += entity
-                    } else {
-                        existingMetadataEntities += entity
+                        newMetadataEntities += buildMetadataOnlyEntity(meta)
+                    } else if (existing.isArchived != meta.isArchived || existing.isTrashed != meta.isTrashed) {
+                        val deletedAt = if (meta.isTrashed) existing.deletedAtMs ?: meta.lastModified else null
+                        noteDao.updateArchiveAndTrashState(path, meta.isArchived, meta.isTrashed, deletedAt)
                     }
                 }
 
                 // 5. Update DB
                 val dbWriteStartMs = SystemClock.elapsedRealtime()
                 if (toDelete.isNotEmpty()) {
+                    val finished = pendingConversions.edit()
                     toDelete.forEach { path ->
                         val recordId = dbNotes[path]?.recordId ?: path
                         noteLinkDao.deleteBySource(path, recordId)
                         noteLinkDao.markTargetUnresolved(path, recordId)
-                        if (!preserveExternalRecordsForS3()) deleteNoteRecordsForPath(path, recordId)
+                        // A completed SAF conversion may precede its batched Room rename.
+                        val counterpart = if (path.isJenc()) path.removeSuffix(".jenc") else "$path.jenc"
+                        if (counterpart in fsPaths && pendingConversions.contains(conversionKey(path))) {
+                            prefsManager.replacePinnedNotePath(path, counterpart)
+                            prefsManager.replaceFavoriteNotePath(path, counterpart)
+                            finished.remove(conversionKey(path))
+                        } else if (!preserveExternalRecordsForSync()) {
+                            // A directory outside the scanner's scope is not evidence its files were deleted.
+                            val unscanned = dbNotes[path]?.folder.orEmpty().split('/').any {
+                                it.startsWith('.') && it != TASK_STORE_FOLDER && !FolderLock.isMarker(it)
+                            }
+                            if (!unscanned) deleteNoteRecordsForPath(path, recordId)
+                        }
                     }
                     noteDao.deleteNotesByPaths(toDelete)
+                    finished.apply()
                     reconcileAllWikilinkResolutions()
                 }
                 if (newMetadataEntities.isNotEmpty()) {
                     noteDao.insertNotes(newMetadataEntities)
                 }
-                existingMetadataEntities.forEach { entity ->
-                    noteDao.updateNoteMetadata(
-                        filePath = entity.filePath,
-                        fileName = entity.fileName,
-                        folder = entity.folder,
-                        title = entity.title,
-                        lastModifiedMs = entity.lastModifiedMs,
-                        createdAtMs = entity.createdAtMs,
-                        color = entity.color,
-                        reminder = entity.reminder,
-                        isPinned = entity.isPinned,
-                        isFavorite = entity.isFavorite,
-                        isArchived = entity.isArchived,
-                        isTrashed = entity.isTrashed,
-                        deletedAtMs = entity.deletedAtMs,
-                        firstImageReference = entity.firstImageReference,
-                        yamlTags = entity.yamlTags,
-                    )
-                }
 
                 logStartupPerf(
-                    "refreshNotesInternal db write done new=${newMetadataEntities.size} existing=${existingMetadataEntities.size} delete=${toDelete.size} " +
+                    "refreshNotesInternal db write done new=${newMetadataEntities.size} delete=${toDelete.size} " +
                         "elapsed=${SystemClock.elapsedRealtime() - dbWriteStartMs}ms total=${SystemClock.elapsedRealtime() - refreshStartMs}ms",
                 )
 
@@ -3246,14 +3847,16 @@ class RoomNoteRepository(
 
                     // Update labels in DB
                     // We can just nuke and rebuild labels as they are just folder names
-                    labelDao.deleteAll()
-                    labelDao.insertAll(currentLabels.map { LabelEntity(it) })
+                    database.withTransaction {
+                        labelDao.deleteAll()
+                        labelDao.insertAll(currentLabels.map { LabelEntity(it) })
+                    }
                 } catch (e: Exception) {
                     KardLeafLog.e("RoomNoteRepository", "Error syncing labels", e)
                 }
 
                 fileSignatures.clear()
-                fileSignatures.putAll(fsFiles.mapValues { it.value.signature() })
+                fileSignatures.putAll(fsFiles.mapValues { it.value.signature })
 
                 refreshResult =
                     RefreshResult(
@@ -3263,88 +3866,69 @@ class RoomNoteRepository(
                         deletedPaths = toDelete.toSet(),
                     )
 
+                queueEncryption(toEncrypt)
                 if (toProcess.isNotEmpty()) {
                     val contentTargets = toProcess.mapNotNull { path -> fsFiles[path]?.let { path to it } }
-                    indexingContinuesInBackground = !fromS3
+                    indexingContinuesInBackground = true
                     _isIndexing.value = true
                     logStartupPerf(
                         "refreshNotesInternal indexing scheduled targets=${contentTargets.size} bypassCache=$shouldForceReloadAllContent total=${SystemClock.elapsedRealtime() - refreshStartMs}ms",
                     )
-                    val indexContent: suspend () -> Unit = {
+                    (indexOwner ?: indexingScope).launch(Dispatchers.IO) {
                         val indexingStartMs = SystemClock.elapsedRealtime()
                         try {
                             indexNoteContentInBackground(
                                 targets = contentTargets,
                                 existing = dbNotes,
-                                bypassCache = fromS3 || shouldForceReloadAllContent,
+                                bypassCache = fromSync || shouldForceReloadAllContent,
                                 generation = generation,
-                                strict = fromS3,
+                                strict = indexOwner != null,
                             )
                             if (wikilinksNeedRebuild && generation == refreshGeneration.get()) {
                                 wikilinkPrefs.edit().putBoolean(WIKILINK_REBUILD_V17_KEY, true).apply()
                             }
                         } finally {
-                            _isIndexing.value = false
+                            if (generation == refreshGeneration.get()) _isIndexing.value = false
                             logStartupPerf(
                                 "indexing done targets=${contentTargets.size} elapsed=${SystemClock.elapsedRealtime() - indexingStartMs}ms",
                             )
                         }
                     }
-                    if (fromS3) indexContent() else indexingScope.launch { indexContent() }
                 } else {
                     logStartupPerf("refreshNotesInternal indexing not needed total=${SystemClock.elapsedRealtime() - refreshStartMs}ms")
                 }
             } catch (e: Exception) {
                 KardLeafLog.e("RoomNoteRepository", "Critical error in refreshNotes", e)
-                if (fromS3) refreshResult = refreshResult.copy(success = false)
+                if (fromSync || manual) refreshResult = refreshResult.copy(success = false)
             } finally {
                 if (!indexingContinuesInBackground) {
                     _isIndexing.value = false
                 }
-                completedRefreshResult.value = refreshResult
-                refreshMutex.unlock()
                 logStartupPerf(
                     "refreshNotesInternal done generation=${refreshResult.generation} success=${refreshResult.success} " +
                         "added=${refreshResult.addedPaths.size} modified=${refreshResult.modifiedPaths.size} " +
                         "deleted=${refreshResult.deletedPaths.size} total=${SystemClock.elapsedRealtime() - refreshStartMs}ms",
                 )
-                if (pendingRefresh.getAndSet(false)) {
-                    val pendingForce = pendingRefreshForceReload.getAndSet(false)
-                    logStartupPerf("refreshNotesInternal run pending force=$pendingForce")
-                    refreshNotesInternal(forceReloadIfMetadataUnchanged = pendingForce)
-                }
             }
             refreshResult
         }
 
-    private fun buildMetadataOnlyEntity(
-        meta: FileMeta,
-        existing: NoteMetadataEntity?,
-    ): NoteEntity {
+    private fun buildMetadataOnlyEntity(meta: FileMeta): NoteEntity {
         val path = joinPath(meta.folderName, meta.fileName)
-        val existingTags = existing?.yamlTags?.let { NoteFormatUtils.tagsFromStorage(it) }.orEmpty()
-        if (existingTags.isNotEmpty()) {
-            logYamlTagTrace("buildMetadataOnlyEntity path=$path keepExistingTags=$existingTags lastModified=${meta.lastModified}")
-        }
         return NoteEntity(
             filePath = path,
-            recordId = existing?.recordId?.takeIf { it.isNotBlank() } ?: path,
             fileName = meta.fileName,
             folder = meta.folderName,
-            title = meta.fileName.substringBeforeLast("."),
-            contentPreview = existing?.contentPreview.orEmpty().take(200),
+            title = meta.fileName.noteBaseName(),
+            contentPreview = "",
             content = "",
             lastModifiedMs = meta.lastModified,
-            createdAtMs = existing?.createdAtMs ?: meta.lastModified,
             color = 0xFFFFFFFF,
-            reminder = existing?.reminder,
             isPinned = prefsManager.isNotePinned(path),
             isFavorite = prefsManager.isNoteFavorite(path),
             isArchived = meta.isArchived,
             isTrashed = meta.isTrashed,
-            deletedAtMs = if (meta.isTrashed) existing?.deletedAtMs ?: meta.lastModified else null,
-            firstImageReference = existing?.firstImageReference,
-            yamlTags = existing?.yamlTags.orEmpty(),
+            deletedAtMs = if (meta.isTrashed) meta.lastModified else null,
         )
     }
 
@@ -3355,16 +3939,23 @@ class RoomNoteRepository(
         generation: Long,
         strict: Boolean = false,
     ) {
+        var failedReads = 0
+        fun isCurrent(): Boolean {
+            val current = generation == refreshGeneration.get()
+            check(current || !strict) { "索引被新一轮刷新替代" }
+            return current
+        }
         targets.chunked(25).forEachIndexed { batchIndex, batch ->
-            if (strict) check(generation == refreshGeneration.get()) { "索引被新一轮刷新替代" }
-            if (generation != refreshGeneration.get()) return
             val batchStartMs = SystemClock.elapsedRealtime()
             val notesToUpsert =
                 batch.mapNotNull { (path, meta) ->
+                    if (path.isJenc() && !markor.configured) return@mapNotNull null
                     try {
-                        val rawContent = if (strict) {
-                            checkNotNull(readTextOrNull(meta.file, bypassCache = true)) { "同步正文读取失败，已保留原缓存" }
-                        } else readText(meta.file, bypassCache = bypassCache)
+                        val rawContent = fileTreeMutationMutex.withLock {
+                            if (!isCurrent()) return
+                            if (fileSignatures[path] !== meta.signature) return@mapNotNull null
+                            textCache.read(meta.file, bypassCache, reportFailure = true)
+                        } ?: throw IOException("笔记读取失败，已保留原缓存")
                         val frontMatter = NoteFormatUtils.parseFrontMatter(rawContent)
                         val parsedYamlTags = NoteFormatUtils.extractTags(frontMatter)
                         val parsedRecordId = NoteFormatUtils.extractKardLeafId(frontMatter) ?: path
@@ -3377,7 +3968,7 @@ class RoomNoteRepository(
                             recordId = parsedRecordId,
                             fileName = meta.fileName,
                             folder = meta.folderName,
-                            title = meta.fileName.substringBeforeLast("."),
+                            title = meta.fileName.noteBaseName(),
                             contentPreview = frontMatter.cleanContent.take(200),
                             content = frontMatter.cleanContent,
                             lastModifiedMs = meta.lastModified,
@@ -3392,26 +3983,29 @@ class RoomNoteRepository(
                             firstImageReference = extractFirstImageReference(frontMatter.cleanContent).orEmpty(),
                             yamlTags = NoteFormatUtils.tagsToStorage(parsedYamlTags),
                         )
+                    } catch (_: MarkorPasswordRequired) {
+                        null
                     } catch (e: Exception) {
-                        if (strict) throw e
-                        KardLeafLog.e("RoomNoteRepository", "Error indexing file: $path", e)
+                        if (e is CancellationException) throw e
+                        failedReads++
+                        if (!strict) KardLeafLog.e("RoomNoteRepository", "Error indexing file: $path", e)
                         null
                     }
-            }
-            if (notesToUpsert.isNotEmpty()) {
-                if (strict) check(generation == refreshGeneration.get()) { "索引被新一轮刷新替代" }
-                if (generation != refreshGeneration.get()) return
+                }
+            if (notesToUpsert.isNotEmpty()) fileTreeMutationMutex.withLock {
+                if (!isCurrent()) return
+                // A save replaces its signature object even when the provider reuses size and timestamp.
+                val scanned = batch.toMap()
                 val currentByPath = noteDao.getNoteShellsByPaths(notesToUpsert.map { it.filePath }).associateBy { it.filePath }
                 val freshNotes = notesToUpsert.filter { note ->
-                    currentByPath[note.filePath]?.let { current ->
-                        current.lastModifiedMs == note.lastModifiedMs &&
-                            current.fileName == note.fileName &&
-                            current.folder == note.folder &&
-                            current.isArchived == note.isArchived &&
-                            current.isTrashed == note.isTrashed
-                    } == true
+                    val current = currentByPath[note.filePath] ?: return@filter false
+                    val before = existing[note.filePath]
+                    fileSignatures[note.filePath] === scanned.getValue(note.filePath).signature &&
+                        current.lastModifiedMs == (before?.lastModifiedMs ?: note.lastModifiedMs) &&
+                        current.fileName == (before?.fileName ?: note.fileName) &&
+                        current.folder == (before?.folder ?: note.folder) &&
+                        current.isArchived == note.isArchived && current.isTrashed == note.isTrashed
                 }
-                if (strict) check(freshNotes.size == notesToUpsert.size) { "索引期间文件已变化" }
                 if (freshNotes.isNotEmpty()) {
                     noteDao.insertNotes(freshNotes)
                     val metadata = noteDao.getAllNoteMetadataSync()
@@ -3432,6 +4026,8 @@ class RoomNoteRepository(
                 )
             }
         }
+        // Keep the retry flag, but do not let one unreadable file starve later batches.
+        if (strict) check(failedReads == 0) { "有 $failedReads 篇笔记读取失败，已保留原缓存" }
     }
 
     private data class FileMeta(
@@ -3444,7 +4040,7 @@ class RoomNoteRepository(
         val isArchived: Boolean,
         val isTrashed: Boolean,
     ) {
-        fun signature() = FileSignature(lastModified = lastModified, length = length)
+        val signature = FileSignature(lastModified = lastModified, length = length)
     }
 
     private data class SafChild(
@@ -3462,7 +4058,7 @@ class RoomNoteRepository(
         root: DocumentFile,
         output: MutableMap<String, FileMeta>,
         folderOutput: MutableSet<String>,
-        archivedNotesByFileName: Map<String, NoteMetadataEntity>,
+        archivedNotesByFileName: Map<String, List<String>>,
     ): Boolean {
         val treeUri = rootTreeUri ?: return false
         val rootDocumentId = currentRootDocumentId() ?: return false
@@ -3488,6 +4084,7 @@ class RoomNoteRepository(
                 }
         if (trashDocumentId != null) {
             val trashChildren = querySafChildren(treeUri, trashDocumentId, failOnError = true)
+            scanPrivateFolder(treeUri, trashChildren, true, output, folderOutput)
             trashChildren
                 .filter { !it.isDirectory && isMarkdownTextFile(it.name) }
                 .forEach { child ->
@@ -3503,7 +4100,7 @@ class RoomNoteRepository(
                 }
             trashChildren
                 .filter { it.isDirectory }
-                .filter { it.name.isNotBlank() && !it.name.startsWith(".") }
+                .filter { it.name.isNotBlank() && (!it.name.startsWith(".") || FolderLock.isMarker(it.name)) }
                 .forEach { folder ->
                     scanSafFolderMeta(
                         treeUri = treeUri,
@@ -3523,7 +4120,7 @@ class RoomNoteRepository(
     private fun scanSafArchiveMeta(
         treeUri: Uri,
         rootDocumentId: String,
-        archivedNotesByFileName: Map<String, NoteMetadataEntity>,
+        archivedNotesByFileName: Map<String, List<String>>,
         output: MutableMap<String, FileMeta>,
     ) {
         val systemDocumentId = findSafChildDirectoryId(treeUri, rootDocumentId, ".KardLeaf", failOnError = true) ?: return
@@ -3544,10 +4141,12 @@ class RoomNoteRepository(
         querySafChildren(treeUri, archiveDocumentId, failOnError = true)
             .filter { !it.isDirectory && isMarkdownTextFile(it.name) }
             .forEach { child ->
-                val folderName = archivedNotesByFileName[child.name]?.folder.orEmpty()
+                val folderName = FolderLock.globalArchiveFolder(archivedNotesByFileName[child.name]) {
+                    output[joinPath(it, child.name)]?.isArchived == true
+                }
                 val path = joinPath(folderName, child.name)
-                if (output[path]?.isArchived == false) {
-                    KardLeafLog.w("RoomNoteRepository", "archive scan collision kept active path=$path")
+                if (path in output) {
+                    KardLeafLog.w("RoomNoteRepository", "archive scan collision kept existing path=$path")
                     return@forEach
                 }
                 addSafFileMeta(
@@ -3560,6 +4159,18 @@ class RoomNoteRepository(
                     output = output,
                 )
             }
+    }
+
+    private fun scanPrivateFolder(
+        treeUri: Uri,
+        children: List<SafChild>,
+        trashed: Boolean,
+        output: MutableMap<String, FileMeta>,
+        folderOutput: MutableSet<String>,
+    ) {
+        val system = children.firstOrNull { it.isDirectory && it.name == TASK_STORE_FOLDER } ?: return
+        val encrypted = findSafChildDirectoryId(treeUri, system.documentId, "encrypted", failOnError = true) ?: return
+        scanSafFolderMeta(treeUri, encrypted, FolderLock.PRIVATE_FOLDER, false, trashed, output, folderOutput)
     }
 
     private fun scanSafFolderMeta(
@@ -3575,6 +4186,7 @@ class RoomNoteRepository(
             folderOutput.addAll(folderPathWithParents(folderName))
         }
         val children = querySafChildren(treeUri, documentId, failOnError = true)
+        if (folderName.isEmpty()) scanPrivateFolder(treeUri, children, isTrashed, output, folderOutput)
 
         children
             .asSequence()
@@ -3612,6 +4224,7 @@ class RoomNoteRepository(
                 }
         }
 
+        if (folderName == FolderLock.PRIVATE_FOLDER) return
         children
             .asSequence()
             .filter { it.isDirectory }
@@ -3748,6 +4361,7 @@ class RoomNoteRepository(
         if (documentId == rootDocumentId) return null
         if (!documentId.startsWith("$rootDocumentId/")) return null
         val relativePath = normalizeFolderPath(documentId.removePrefix("$rootDocumentId/"))
+        if (FolderLock.isPrivateSubfolder(FolderLock.parent(relativePath))) return null
         return relativePath.takeIf { isMarkdownTextFile(it.substringAfterLast("/")) }
     }
 
@@ -3789,13 +4403,13 @@ class RoomNoteRepository(
     }
 
     private fun isMarkdownTextFile(fileName: String): Boolean =
-        fileName.endsWith(".md", ignoreCase = true) || fileName.endsWith(".txt", ignoreCase = true)
+        fileName.removeSuffix(".jenc").let { it.endsWith(".md", true) || it.endsWith(".txt", true) }
 
     private fun addFileNameMarker(
         fileName: String,
         marker: String,
     ): String {
-        val extensionIndex = fileName.lastIndexOf('.').takeIf { it > 0 } ?: fileName.length
+        val extensionIndex = fileName.removeSuffix(".jenc").lastIndexOf('.').takeIf { it > 0 } ?: fileName.length
         return fileName.substring(0, extensionIndex) + marker + fileName.substring(extensionIndex)
     }
 
@@ -3818,7 +4432,7 @@ class RoomNoteRepository(
     private fun originalFileNameFromTrash(fileName: String): String {
         val markerIndex = fileName.lastIndexOf(TRASH_FILE_MARKER)
         if (markerIndex <= 0) return fileName
-        val extensionIndex = fileName.lastIndexOf('.')
+        val extensionIndex = fileName.removeSuffix(".jenc").lastIndexOf('.')
         if (extensionIndex <= markerIndex + TRASH_FILE_MARKER.length) return fileName
         return fileName.substring(0, markerIndex) + fileName.substring(extensionIndex)
     }
@@ -3829,7 +4443,7 @@ class RoomNoteRepository(
     ): String? {
         if (targetFolder.findFile(preferredFileName) == null) return preferredFileName
 
-        val extensionIndex = preferredFileName.lastIndexOf('.').takeIf { it > 0 } ?: preferredFileName.length
+        val extensionIndex = preferredFileName.removeSuffix(".jenc").lastIndexOf('.').takeIf { it > 0 } ?: preferredFileName.length
         val baseName = preferredFileName.substring(0, extensionIndex)
         val extension = preferredFileName.substring(extensionIndex)
         for (index in 1..100) {
@@ -3842,14 +4456,14 @@ class RoomNoteRepository(
 
     private fun isUserLabelFolderName(name: String): Boolean =
         name.isNotBlank() &&
-            !name.startsWith(".") &&
+            (!name.startsWith(".") || FolderLock.isMarker(name)) &&
             name != "Archived" &&
             name != prefsManager.getTrashFolderName() &&
             name != "Trash"
 
     private fun scanArchiveMeta(
         root: DocumentFile,
-        archivedNotesByFileName: Map<String, NoteMetadataEntity>,
+        archivedNotesByFileName: Map<String, List<String>>,
         output: MutableMap<String, FileMeta>,
     ) {
         findFolder(root, TASK_STORE_FOLDER)
@@ -3872,10 +4486,12 @@ class RoomNoteRepository(
             .filter { it.isFile && isMarkdownTextFile(it.name.orEmpty()) }
             .forEach { file ->
                 val fileName = file.name ?: return@forEach
-                val folderName = archivedNotesByFileName[fileName]?.folder.orEmpty()
+                val folderName = FolderLock.globalArchiveFolder(archivedNotesByFileName[fileName]) {
+                    output[joinPath(it, fileName)]?.isArchived == true
+                }
                 val path = joinPath(folderName, fileName)
-                if (output[path]?.isArchived == false) {
-                    KardLeafLog.w("RoomNoteRepository", "archive scan collision kept active path=$path")
+                if (path in output) {
+                    KardLeafLog.w("RoomNoteRepository", "archive scan collision kept existing path=$path")
                     return@forEach
                 }
                 output[path] = FileMeta(
@@ -3919,7 +4535,7 @@ class RoomNoteRepository(
                             "elapsed=${listElapsedMs}ms pinned=$isPinned archived=$isArchiveTarget trashed=$isTrashed",
                     )
                 }
-                listed.filter { it.isFile && (it.name?.endsWith(".md") == true || it.name?.endsWith(".txt") == true) }.forEach {
+                listed.filter { it.isFile && isMarkdownTextFile(it.name.orEmpty()) }.forEach {
                         file ->
                     val fileName = file.name ?: return@forEach
                     val filePath = joinPath(folderName, fileName)
@@ -3958,6 +4574,7 @@ class RoomNoteRepository(
             }
         }
 
+        if (folderName == FolderLock.PRIVATE_FOLDER) return
         val childListStartMs = SystemClock.elapsedRealtime()
         val children = folder.listFiles()
         val childListElapsedMs = SystemClock.elapsedRealtime() - childListStartMs
@@ -3973,7 +4590,7 @@ class RoomNoteRepository(
             .filter { child ->
                 val name = child.name.orEmpty()
                 name.isNotBlank() &&
-                    !name.startsWith(".") &&
+                    (!name.startsWith(".") || FolderLock.isMarker(name)) &&
                     name != "Archived" &&
                     name != prefsManager.getTrashFolderName() &&
                     name != "Trash"
@@ -4096,7 +4713,7 @@ class RoomNoteRepository(
             }
 
             val targetLabelFolder = if (isArchive) {
-                getArchiveFolder(root, create = true)
+                getArchiveFolder(root, create = true, folder)
             } else {
                 val sysRoot = getTrashRoot(root, create = true)
                 sysRoot?.let { getOrCreateFolder(it, folder) }
@@ -4120,13 +4737,11 @@ class RoomNoteRepository(
         isPinned: Boolean,
     ): DocumentFile? {
         val effectiveRoot = if (isTrashed) getTrashRoot(root, create = false) else root
-        if (isArchived && !isTrashed) {
-            findArchiveNoteDocument(effectiveRoot ?: root, fileName)?.let { return it }
-        }
-        val sourceFolderDoc = effectiveRoot?.let { findFolder(it, folder) } ?: return null
+        val sourceFolderDoc = effectiveRoot?.let { findFolder(it, folder) }
+            ?: return if (isArchived && !isTrashed) findArchiveNoteDocument(root, fileName) else null
         return when {
             isTrashed -> sourceFolderDoc.findFile(fileName)
-            isArchived -> sourceFolderDoc.findFile("Archived")?.findFile(fileName)
+            isArchived -> sourceFolderDoc.findFile("Archived")?.findFile(fileName) ?: findArchiveNoteDocument(root, fileName)
             isPinned -> sourceFolderDoc.findFile("Pinned")?.findFile(fileName)
                 ?: sourceFolderDoc.findFile(fileName)
             else -> sourceFolderDoc.findFile(fileName)
@@ -4151,7 +4766,7 @@ class RoomNoteRepository(
             KardLeafLog.e("RoomNoteRepository", "$reason target conflict: $fileName")
             return null
         }
-        val newFile = targetFolder.createFile("text/markdown", fileName) ?: run {
+        val newFile = targetFolder.createFile(fileName.noteMime(), fileName) ?: run {
             KardLeafLog.e("RoomNoteRepository", "$reason failed to create target: $fileName")
             return null
         }
@@ -4224,7 +4839,12 @@ class RoomNoteRepository(
 
     private suspend fun countHeatmapCharacters(file: DocumentFile): Long? {
         return try {
-            context.contentResolver.openInputStream(file.uri)?.bufferedReader()?.use { reader ->
+            val input = if (file.name.orEmpty().isJenc()) {
+                readTextOrNull(file)?.reader()?.buffered()
+            } else {
+                context.contentResolver.openInputStream(file.uri)?.bufferedReader()
+            }
+            input?.use { reader ->
                 var characterCount = 0L
                 var lineIndex = 0
                 var inFrontMatter = false
@@ -4259,20 +4879,29 @@ class RoomNoteRepository(
         }
     }
 
+    private fun writeNoteText(file: DocumentFile, name: String, content: String, password: String?) {
+        val bytes = if (name.isJenc()) markor.encrypt(content.toByteArray(), checkNotNull(password)) else null
+        context.contentResolver.openOutputStream(file.uri, "wt")?.use { stream ->
+            if (bytes != null) stream.write(bytes)
+            else OutputStreamWriter(stream).use { it.write(content) }
+        } ?: throw IOException("openOutputStream returned null")
+    }
+
     private suspend fun readText(
         file: DocumentFile,
         bypassCache: Boolean = false,
-    ): String = textCache.read(file, bypassCache).orEmpty()
+    ): String = textCache.read(file, bypassCache)
+        ?: if (file.name.orEmpty().isJenc()) throw IOException("无法解密笔记，请检查 Markor 密码") else ""
 
     private suspend fun readTextOrNull(
         file: DocumentFile,
         bypassCache: Boolean = false,
     ): String? = textCache.read(file, bypassCache)
 
-    private suspend fun updateTextCache(
-        file: DocumentFile,
-        text: String,
-    ) = textCache.update(file, text)
+    internal suspend fun clearFolderSessionCaches() {
+        clearTextCache()
+        invalidateThumbnailCaches()
+    }
 
     private suspend fun clearTextCache() = textCache.clear()
 
@@ -4287,6 +4916,8 @@ class RoomNoteRepository(
     private suspend fun readNoteFromFileForEditor(
         entity: NoteEntity,
         file: DocumentFile,
+        reportFailure: Boolean = false,
+        bypassCache: Boolean = false,
     ): NoteFileReadResult? {
         val startMs = SystemClock.elapsedRealtime()
         KardLeafLog.d(
@@ -4297,7 +4928,7 @@ class RoomNoteRepository(
             OPEN_PATH_PROBE_TAG,
             "external readNoteForEditor start path=${entity.filePath} folder=${entity.folder} fileName=${file.name} length=${file.length()}",
         )
-        val rawContent = readTextOrNull(file) ?: run {
+        val rawContent = textCache.read(file, bypassCache = bypassCache, reportFailure = reportFailure) ?: run {
             KardLeafLog.w(
                 LARGE_NOTE_OPEN_TRACE_TAG,
                 "repo readNoteForEditor readText missing path=${entity.filePath} elapsed=${SystemClock.elapsedRealtime() - startMs}ms",
@@ -4349,7 +4980,7 @@ class RoomNoteRepository(
         return NoteFileReadResult(
             entity = entity.copy(
                 recordId = parsedRecordId,
-                title = file.name?.substringBeforeLast(".") ?: entity.title,
+                title = file.name?.noteBaseName() ?: entity.title,
                 contentPreview = frontMatter.cleanContent.take(200),
                 content = frontMatter.cleanContent,
                 lastModifiedMs = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
@@ -4618,7 +5249,7 @@ class RoomNoteRepository(
                     joinPath(referenceFolder, targetName)
                 }
             "![[${reference}]]"
-            } finally { prefsManager.markWebDavRealtimeLocalDirty() }
+            } finally { prefsManager.markSyncDirty() }
             }
         }
 
@@ -4641,7 +5272,7 @@ class RoomNoteRepository(
             val saved = writeTextDocument(sourceFile, drawingSource)
             if (saved) invalidateThumbnailCaches()
             saved
-            } finally { prefsManager.markWebDavRealtimeLocalDirty() }
+            } finally { prefsManager.markSyncDirty() }
             }
         }
 
@@ -4907,7 +5538,7 @@ class RoomNoteRepository(
                     "elapsed=${SystemClock.elapsedRealtime() - startMs}ms",
             )
             ImageAnnotationSaveResult(newReference, newlyCreated = true)
-            } finally { prefsManager.markWebDavRealtimeLocalDirty() }
+            } finally { prefsManager.markSyncDirty() }
             }
         }
 
@@ -5214,7 +5845,7 @@ class RoomNoteRepository(
                 } ?: error("无法读取附件")
                 KardLeafLog.d(PREVIEW_MEDIA_TRACE_TAG, "import copied mime=$mime bytes=$copied")
                 check(expectedSize == null || expectedSize == copied) { "附件读取不完整，请重试" }
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                currentCoroutineContext().ensureActive()
                 val path = relativePath(currentFolder, "attachments/${target.name ?: error("无法读取附件名称")}")
                 val label = sourceName.replace(Regex("[\\p{Cntrl}]"), " ")
                     .replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
@@ -5222,7 +5853,7 @@ class RoomNoteRepository(
                     PREVIEW_MEDIA_TRACE_TAG,
                     "import done mime=$mime bytes=$copied referenceHash=${path.hashCode()} referenceLen=${path.length}",
                 )
-                prefsManager.markWebDavRealtimeLocalDirty()
+                prefsManager.markSyncDirty()
                 "[$label](<${Uri.encode(path, "/.")}>)"
             } catch (error: Exception) {
                 KardLeafLog.w(PREVIEW_MEDIA_TRACE_TAG, "import failed mime=$mime", error)
@@ -5418,7 +6049,7 @@ class RoomNoteRepository(
                 "KardLeafCM6Trace",
                 "[insert-image] repository import done elapsed=${SystemClock.elapsedRealtime() - importStartMs}ms reference=$reference",
             )
-            prefsManager.markWebDavRealtimeLocalDirty()
+            prefsManager.markSyncDirty()
             "![[${reference}]]"
             }
         }
@@ -6237,6 +6868,7 @@ class RoomNoteRepository(
     override suspend fun emptyTrash() =
         withContext(Dispatchers.IO) {
             val deletedEntities = noteDao.getTrashedNoteShellsSync()
+                .filter { canRead(it.filePath) }
                 .filter { entity ->
                     val deleted = findNoteDocument(entity)?.delete() == true
                     if (!deleted) KardLeafLog.e("RoomNoteRepository", "Failed to delete trashed note file: ${entity.filePath}")
@@ -6248,7 +6880,7 @@ class RoomNoteRepository(
                     deleteNoteRecordsForPath(entity.filePath, entity.recordId)
                 }
                 noteDao.deleteNotesByPaths(deletedEntities.map { it.filePath })
-                markWebDavRealtimeLocalDirty()
+                markSyncDirty()
             }
         }
 
@@ -6274,7 +6906,7 @@ class RoomNoteRepository(
                     deleteNoteRecordsForPath(entity.filePath, entity.recordId)
                 }
                 noteDao.deleteNotesByPaths(deletedEntities.map { it.filePath })
-                markWebDavRealtimeLocalDirty()
+                markSyncDirty()
             }
         }
 
@@ -6284,20 +6916,28 @@ class RoomNoteRepository(
         val rawContent =
             (findNoteDocumentDirectFirst(entity, traceReason = "resolveNoteRecordId")
                 ?: findDocumentByPath(notePath, traceReason = "resolveNoteRecordId.fallbackPath"))
-                ?.let { readText(it) }
+                ?.let { readTextOrNull(it) }
+        if (notePath.isJenc() && rawContent == null) return entity.recordId
         val kardLeafId = rawContent?.let { NoteFormatUtils.extractKardLeafId(it) }?.takeIf { it.isNotBlank() }
         val recordId = kardLeafId ?: notePath
         syncNoteRecordsWithResolvedId(notePath, recordId)
         return recordId
     }
 
-    private suspend fun resolveOrCreateNoteRecordIdForRemark(notePath: String): String {
+    private fun readyForWrite(path: String): Boolean {
+        if (path.isJenc() || !FolderLock.encrypted(FolderLock.parent(path))) return true
+        protectionError.value = "此笔记尚未完成加密，请检查默认加密密码并刷新笔记库。"
+        return false
+    }
+
+    private suspend fun resolveOrCreateNoteRecordIdForRemark(notePath: String): String? {
+        if (!canRead(notePath) || !readyForWrite(notePath)) return null
         if (notePath.isBlank()) return notePath
         val entity = noteDao.getNoteShellByPath(notePath) ?: return notePath
         val file = findNoteDocumentDirectFirst(entity, traceReason = "resolveOrCreateNoteRecordIdForRemark")
             ?: findDocumentByPath(notePath, traceReason = "resolveOrCreateNoteRecordIdForRemark.fallbackPath")
             ?: return notePath
-        val rawContent = readText(file)
+        val rawContent = readTextOrNull(file) ?: return null
         val frontMatter = NoteFormatUtils.parseFrontMatter(rawContent)
         NoteFormatUtils.extractKardLeafId(frontMatter)?.let { recordId ->
             syncNoteRecordsWithResolvedId(notePath, recordId)
@@ -6309,13 +6949,10 @@ class RoomNoteRepository(
         val recordId = NoteFormatUtils.extractKardLeafId(fullContent) ?: notePath
         if (recordId == notePath) return notePath
 
-        context.contentResolver.openOutputStream(file.uri, "wt")?.use { outputStream ->
-            OutputStreamWriter(outputStream).use { writer ->
-                writer.write(fullContent)
-            }
-        }
+        val password = if (entity.fileName.isJenc()) textCache.password(file) else null
+        writeNoteText(file, entity.fileName, fullContent, password)
         lastLocalWriteElapsedMs = SystemClock.elapsedRealtime()
-        updateTextCache(file, fullContent)
+        textCache.update(file, fullContent, password)
 
         val writtenLastModified = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
         val readResult = readNoteFromFileForEditor(entity, file) ?: return notePath
@@ -6400,7 +7037,7 @@ class RoomNoteRepository(
         }
         return try {
             val rawContent = readText(oldFileDoc)
-            if (rawContent.isEmpty() && oldFileDoc.length() > 0L) {
+            if (rawContent.isEmpty() && !oldFileDoc.name.orEmpty().isJenc() && oldFileDoc.length() > 0L) {
                 return HistorySnapshotContentSource(fallbackReason = "old-file-read-empty")
             }
             val frontMatter = NoteFormatUtils.parseFrontMatter(rawContent)
@@ -6422,6 +7059,7 @@ class RoomNoteRepository(
     ) {
         val historyLimit = prefsManager.getHistoryVersionLimit()
         if (historyLimit <= 0) return
+        val trace = currentCoroutineContext()[EditorBackTrace]
         // Reuse the same Markdown read that supplied the history body and metadata.
         val recordId = if (externalRawContent != null) {
             val resolvedId = NoteFormatUtils.extractKardLeafId(externalRawContent) ?: entity.filePath
@@ -6430,6 +7068,7 @@ class RoomNoteRepository(
         } else {
             resolveNoteRecordId(entity.filePath)
         }
+        trace?.mark("historyKey")
         val snapshotContent = externalContent ?: entity.content.also {
             logRoomContentAudit(
                 "history snapshot fallback to Room content reason=${externalFallbackReason ?: "external-content-null"} path=${entity.filePath} roomLen=${entity.content.length}",
@@ -6444,6 +7083,7 @@ class RoomNoteRepository(
             ),
         )
         noteHistoryDao.pruneOldVersions(recordId, historyLimit)
+        trace?.mark("historyRoom")
         recordExternalBackup.syncHistory(recordId)
     }
 
@@ -6458,8 +7098,11 @@ class RoomNoteRepository(
     private fun getArchiveFolder(
         root: DocumentFile,
         create: Boolean,
-    ): DocumentFile? =
-        if (create) getOrCreateFolder(root, ARCHIVE_ROOT_PATH) else findFolder(root, ARCHIVE_ROOT_PATH)
+        folder: String = "",
+    ): DocumentFile? {
+        val path = FolderLock.archivePath(folder)
+        return if (create) getOrCreateFolder(root, path) else findFolder(root, path)
+    }
 
     private fun findArchiveNoteDocument(
         root: DocumentFile,
@@ -6504,8 +7147,8 @@ class RoomNoteRepository(
         val candidates = mutableListOf<String>().apply {
             if (!entity.isTrashed) {
                 if (entity.isArchived) {
-                    add(joinPath(ARCHIVE_ROOT_PATH, entity.fileName))
                     add(joinPath(entity.folder, "Archived/${entity.fileName}"))
+                    add(joinPath(ARCHIVE_ROOT_PATH, entity.fileName))
                 }
                 if (entity.isPinned) add(joinPath(entity.folder, "Pinned/${entity.fileName}"))
                 add(basePath)
@@ -6629,7 +7272,7 @@ class RoomNoteRepository(
 
         val result = when {
             entity.isTrashed -> findDirect("trashBase", baseFolder, entity.fileName)
-            entity.isArchived -> findArchiveNoteDocument(root, entity.fileName) ?: run {
+            entity.isArchived -> run {
                 val archivedFolderStartMs = SystemClock.elapsedRealtime()
                 val archivedFolder = baseFolder.findFile("Archived")
                 val archivedFolderElapsedMs = SystemClock.elapsedRealtime() - archivedFolderStartMs
@@ -6640,7 +7283,7 @@ class RoomNoteRepository(
                             "found=${archivedFolder != null} elapsed=${archivedFolderElapsedMs}ms",
                     )
                 }
-                archivedFolder?.let { findDirect("archived", it, entity.fileName) } ?: findDirect("baseFallback", baseFolder, entity.fileName)
+                archivedFolder?.let { findDirect("archived", it, entity.fileName) } ?: findArchiveNoteDocument(root, entity.fileName) ?: findDirect("baseFallback", baseFolder, entity.fileName)
             }
             entity.isPinned -> {
                 val pinnedFolderStartMs = SystemClock.elapsedRealtime()
@@ -6758,7 +7401,13 @@ class RoomNoteRepository(
         oldName: String,
         newName: String,
     ): Boolean {
-        if (!isCaseOnlyFolderRename(oldName, newName)) return folder.renameTo(newName)
+        if (!isCaseOnlyFolderRename(oldName, newName)) {
+            if (!folder.renameTo(newName)) return false
+            if (!FolderLock.isMarker(oldName) && !FolderLock.isMarker(newName)) return true
+            if (folder.name == newName) return true
+            check(folder.renameTo(oldName)) { "存储位置更改了目标名称，回退失败，请检查文件夹" }
+            return false
+        }
         val temporaryName = ".kardleaf-rename-${System.nanoTime()}"
         if (!folder.renameTo(temporaryName)) return false
         val temporaryFolder = parent.findFile(temporaryName)
@@ -6798,6 +7447,9 @@ class RoomNoteRepository(
         return parts.indices.map { index -> parts.take(index + 1).joinToString("/") }
     }
 }
+
+internal fun NoteEntity.renamedWikilinkTargets(newPath: String, newFileName: String, newTitle: String) =
+    listOf(title, fileName, filePath, newTitle, newFileName, newPath)
 
 internal fun isCaseOnlyFolderRename(currentName: String, newName: String): Boolean =
     currentName != newName && currentName.equals(newName, ignoreCase = true)
